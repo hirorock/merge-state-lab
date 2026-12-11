@@ -176,10 +176,28 @@ jobs:
               fi
 
               # 取得に失敗すると以降の判定が素通りするため、ここで見送る
-              if ! detail="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
-                --json headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,changedFiles 2>&1)"; then
-                notify "PR #${number} ${title} を見送りました。PRの情報を取得できません（翌営業日に再試行）" "$url" "" "$detail"
-                exit 0
+              # UNKNOWN は問い合わせを受けてから計算が始まり、数秒で確定する。翌営業日に回さず、
+              # この実行の中で確定するまで取り直す。判定中は statusCheckRollup も空になり得るため、
+              # 状態だけでなく詳細全体を取り直す
+              detail_max_attempts=12
+              detail_retry_seconds=5
+              detail_attempt=1
+              while :; do
+                if ! detail="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                  --json headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,changedFiles 2>&1)"; then
+                  notify "PR #${number} ${title} を見送りました。PRの情報を取得できません（翌営業日に再試行）" "$url" "" "$detail"
+                  exit 0
+                fi
+                if [ "$(echo "$detail" | jq -r '.mergeStateStatus // empty' 2>/dev/null)" != 'UNKNOWN' ] \
+                  || [ "$detail_attempt" -ge "$detail_max_attempts" ]; then
+                  break
+                fi
+                echo "PR #${number} はマージ可否の判定中のため、${detail_retry_seconds}秒後に取り直します（${detail_attempt}/${detail_max_attempts}回目）"
+                sleep "$detail_retry_seconds"
+                detail_attempt=$(( detail_attempt + 1 ))
+              done
+              if [ "$detail_attempt" -gt 1 ]; then
+                echo "PR #${number} の状態を${detail_attempt}回目の取得で確認しました (state=$(echo "$detail" | jq -r '.mergeStateStatus // empty' 2>/dev/null))"
               fi
 
               # 空文字だと数値の判定が素通りするため確認する
