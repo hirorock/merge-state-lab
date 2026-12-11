@@ -1,0 +1,33 @@
+name: npm build check
+
+on:
+  pull_request:
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - ".node-version"
+      - ".github/workflows/npm-build-check.yml"
+
+# CIからPRブランチへは一切書き込まない（書き込むと以後そのPRは永久にマージできなくなる。
+# 詳細は dependabot-patch-merge.yml のcheck run件数の判定コメント）。contents: read で担保する
+permissions:
+  contents: read
+
+jobs:
+  # ジョブID（=check run名）とworkflow名は dependabot-patch-merge.yml と node-patch-merge.yml が
+  # 名前で参照している。変えるときは揃えること
+  build:
+    # checkout と setup-node の固定オーバーヘッドが実行時間の大半を占め、ubuntu-slim では
+    # latest +40〜60秒になる（slim 1m04s / latest 18s）ため latest を使う
+    runs-on: ubuntu-latest
+    # ハングしたrunがランナーと課金を占有し続けないための上限（目安は18秒〜1分）
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # 24 のようにメジャーだけ書くと、ランナーにキャッシュ済みの版が使われるため .node-version を読む
+          node-version-file: .node-version
+          cache: npm
+      # npm ci は package.json の prebuild で実行されるため、ここでは呼ばない（二重実行の回避）
+      - run: npm run build

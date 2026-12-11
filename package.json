@@ -1,0 +1,12 @@
+{
+  "name": "merge-state-lab",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "prebuild": "npm ci",
+    "build": "node -e \"console.log('build ok')\""
+  },
+  "dependencies": {
+    "semver": "7.6.0"
+  }
+}

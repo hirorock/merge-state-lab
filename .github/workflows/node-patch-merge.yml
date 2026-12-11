@@ -1,0 +1,325 @@
+name: Node.js patch merge
+
+on:
+  workflow_dispatch:
+
+# 手動実行とscheduleが重なると、後の側が「マージに失敗しました」と誤って通知する
+concurrency:
+  group: node-patch-merge
+
+# statusCheckRollup の取得に checks / statuses / actions がすべて要る
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: read
+
+env:
+  # node-patch-update.yml と揃えること
+  LABEL_NAME: node-auto-merge-scheduled
+  BRANCH_PREFIX: node-update
+  # npm-build-check.yml の name: とジョブIDに揃えること
+  BUILD_WORKFLOW_NAME: npm build check
+  BUILD_JOB_NAME: build
+
+jobs:
+  # 判定不能時の通知は dependabot-patch-merge.yml が担う
+  gate:
+    if: github.repository == 'hirorock/merge-state-lab' && github.ref_name == 'master'
+    uses: ./.github/workflows/business-day.yml
+
+  merge:
+    needs: gate
+    # forkやmaster以外での実行を止め、営業日だけ動かす（gate失敗時はskip）
+    if: |
+      github.repository == 'hirorock/merge-state-lab' &&
+      github.ref_name == 'master' &&
+      needs.gate.outputs.is_business_day == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      # 作成者の確認に使うApp名を取るだけ。自分のPRは承認できないため、承認・マージは GITHUB_TOKEN で行う
+      - name: 更新PRを作成しているAppを特定
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+
+      # PRの内容で検証コードを差し替えられないよう、チェックアウトせずAPIで読む
+      - name: 自動マージ予定PRを処理
+        id: process
+        run: |
+          # 【重要】set -e は下のループ内に効かない。各判定は値を明示的に確認して見送りに倒すこと
+          set -euo pipefail
+
+          # 送信に失敗しても落とさず、内容はログに残す
+          notify() {
+            printf '%s\n' "$@"
+            if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+              echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+              return 0
+            fi
+            curl -sf --max-time 15 -X POST \
+              -H 'Content-Type: application/json' \
+              -d "$(printf '%s\n' "$@" | jq -Rs '{ text: . }')" \
+              "$SLACK_WEBHOOK_URL" \
+              || echo "::warning::Slack通知の送信に失敗しました"
+          }
+
+          # ?ref= を省くと既定ブランチを読む。先頭の v は落とす
+          read_node_version() {
+            gh api "repos/${GITHUB_REPOSITORY}/contents/.node-version?ref=$1" --jq '.content' \
+              | base64 -d | tr -d '[:space:]' | sed 's/^v//'
+          }
+
+          if [ -z "${APP_SLUG:-}" ]; then
+            notify "Node.jsの自動マージを中止しました。Appを特定できません（翌営業日に再試行）"
+            exit 1
+          fi
+
+          # 不要なPRの判定に使う、マージ先の現在の版
+          if ! base_version="$(read_node_version "$EXPECTED_BASE" 2>&1)" \
+            || ! [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            notify "Node.jsの自動マージを中止しました。${EXPECTED_BASE} の .node-version を読めません（翌営業日に再試行）" "" "$base_version"
+            exit 1
+          fi
+          base_major="${base_version%%.*}"
+
+          if ! prs_json="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --label "$LABEL_NAME" \
+            --state open \
+            --json number,url,title,isDraft,author,baseRefName,headRefName 2>&1)"; then
+            notify "Node.jsの自動マージを中止しました。対象PRの一覧を取得できません（翌営業日に再試行）" "" "$prs_json"
+            exit 1
+          fi
+
+          count="$(echo "$prs_json" | jq 'length' 2>/dev/null || true)"
+          case "$count" in
+            '' | *[!0-9]*)
+              notify "Node.jsの自動マージを中止しました。対象PRの一覧を解釈できません（翌営業日に再試行）" "" "$prs_json"
+              exit 1
+              ;;
+          esac
+
+          # 対象なしは平常のため通知しない
+          if [ "$count" -eq 0 ]; then
+            echo "自動マージ対象のPRはありません"
+            exit 0
+          fi
+
+          # 1件の失敗が他を止めないよう、PRごとにサブシェルで処理する。
+          # マージは1日1件（2件目は判定に使った master の版が古く、デプロイも重なる）。
+          # マージしたら終了コードで知らせてループを抜ける
+          MERGED_EXIT_CODE=10
+          echo "$prs_json" | jq -c '.[]' | while read -r pr; do
+            (
+              number="$(echo "$pr" | jq -r '.number')"
+              url="$(echo "$pr" | jq -r '.url')"
+              title="$(echo "$pr" | jq -r '.title')"
+              is_draft="$(echo "$pr" | jq -r '.isDraft')"
+              is_bot="$(echo "$pr" | jq -r '.author.is_bot')"
+              author="$(echo "$pr" | jq -r '.author.login')"
+              base_ref="$(echo "$pr" | jq -r '.baseRefName')"
+              head_ref="$(echo "$pr" | jq -r '.headRefName')"
+
+              # Draft は人が止めたもの
+              if [ "$is_draft" = 'true' ]; then
+                echo "PR #${number} はDraftのためスキップします"
+                exit 0
+              fi
+
+              # ラベルは人も付けられるため、作成者がAppか確認する（loginは2通りの表記がある）
+              if [ "$is_bot" != 'true' ] \
+                || { [ "$author" != "app/${APP_SLUG}" ] && [ "$author" != "${APP_SLUG}[bot]" ]; }; then
+                echo "PR #${number} は更新用Appの作成ではないためスキップします (author=${author})"
+                exit 0
+              fi
+
+              # 対象版はブランチ名から取る
+              case "$head_ref" in
+                "${BRANCH_PREFIX}/"*) target_version="${head_ref#"${BRANCH_PREFIX}/"}" ;;
+                *)
+                  echo "PR #${number} は更新ブランチではないためスキップします (head=${head_ref})"
+                  exit 0
+                  ;;
+              esac
+              if ! [[ "$target_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "PR #${number} はブランチ名から対象版を読み取れないためスキップします (head=${head_ref})"
+                exit 0
+              fi
+
+              # master以外へのマージは Dev/Stage への即デプロイになる。
+              # 次の「不要なPRを閉じる」判定より前に置く
+              if [ "$base_ref" != "$EXPECTED_BASE" ]; then
+                notify "PR #${number} ${title} を見送りました。マージ先が ${EXPECTED_BASE} ではありません (base=${base_ref})" "$url"
+                exit 0
+              fi
+
+              # master が先にメジャーを変えた・同じ版以上になった場合は不要（マージすると版が下がる）。
+              # 見送るだけだと毎日通知が続くため閉じる。ブランチが残ると同じ版のPRが作られなくなる
+              if [ "${target_version%%.*}" != "$base_major" ] \
+                || [ "$target_version" = "$base_version" ] \
+                || [ "$(printf '%s\n%s\n' "$base_version" "$target_version" | sort -V | tail -n 1)" != "$target_version" ]; then
+                # チェックアウトしていないため --delete-branch は使えない
+                if close_error="$(gh pr close "$url" \
+                  --comment "${EXPECTED_BASE} が ${base_version} になり不要なため閉じます。" 2>&1)"; then
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${head_ref}" > /dev/null \
+                    || echo "::warning::不要になったブランチ ${head_ref} を削除できませんでした"
+                  notify "PR #${number} ${title} を閉じました。${EXPECTED_BASE} が ${base_version} のため不要です" "$url"
+                else
+                  notify "PR #${number} ${title} は不要ですが閉じられませんでした。手で閉じてください（${EXPECTED_BASE} は ${base_version}）" "$url" "" "$close_error"
+                fi
+                exit 0
+              fi
+
+              # 取得に失敗すると以降の判定が素通りするため、ここで見送る
+              if ! detail="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                --json headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,changedFiles 2>&1)"; then
+                notify "PR #${number} ${title} を見送りました。PRの情報を取得できません（翌営業日に再試行）" "$url" "" "$detail"
+                exit 0
+              fi
+
+              # 空文字だと数値の判定が素通りするため確認する
+              require_number() {
+                case "$1" in
+                  '' | *[!0-9]*)
+                    notify "PR #${number} ${title} を見送りました。判定値($2)を取得できません" "$url"
+                    return 1
+                    ;;
+                esac
+              }
+
+              head_sha="$(echo "$detail" | jq -r '.headRefOid // empty')"
+              merge_state="$(echo "$detail" | jq -r '.mergeStateStatus // empty')"
+              review_decision="$(echo "$detail" | jq -r '.reviewDecision // empty')"
+
+              if [ -z "$head_sha" ] || [ -z "$merge_state" ]; then
+                notify "PR #${number} ${title} を見送りました。PRの状態を取得できません" "$url"
+                exit 0
+              fi
+
+              # 更新PRは常に1コミット。人のcommitが混ざっていないか確認する
+              commits_count="$(echo "$detail" | jq '.commits | length')"
+              require_number "$commits_count" 'commits_count' || exit 0
+              if [ "$commits_count" -ne 1 ]; then
+                notify "PR #${number} ${title} を見送りました。コミットが1件ではありません (${commits_count}件)" "$url"
+                exit 0
+              fi
+
+              # loginを解決できないcommitも対象外にする
+              foreign_commits="$(echo "$detail" | jq \
+                --arg app "app/${APP_SLUG}" --arg bot "${APP_SLUG}[bot]" '
+                [.commits[].authors[] | select(.login != $app and .login != $bot)] | length')"
+              require_number "$foreign_commits" 'foreign_commits' || exit 0
+              if [ "$foreign_commits" -ne 0 ]; then
+                notify "PR #${number} ${title} を見送りました。App以外のcommitがあります" "$url"
+                exit 0
+              fi
+
+              changed_files="$(echo "$detail" | jq '.changedFiles')"
+              require_number "$changed_files" 'changedFiles' || exit 0
+              files_list="$(echo "$detail" | jq -r '[.files[]?.path] | join(",")' 2>/dev/null || true)"
+              if [ "$changed_files" -ne 1 ] || [ "$files_list" != '.node-version' ]; then
+                notify "PR #${number} ${title} を見送りました。.node-version 以外の変更があります (${changed_files}件: ${files_list})" "$url"
+                exit 0
+              fi
+
+              # ブランチ名の版と、head SHA の中身が一致するか
+              actual_version="$(read_node_version "$head_sha" 2>/dev/null || true)"
+              if [ "$actual_version" != "$target_version" ]; then
+                notify "PR #${number} ${title} を見送りました。ブランチ名の版(${target_version})と .node-version(${actual_version})が違います" "$url"
+                exit 0
+              fi
+
+              # UNKNOWN（計算中）はチェック結果が空になり得るため、チェックの判定より前に置く
+              if [ "$merge_state" = 'UNKNOWN' ]; then
+                notify "PR #${number} ${title} を見送りました。マージ可否の判定中です（翌営業日に再試行）" "$url"
+                exit 0
+              fi
+
+              # npm build check は .node-version の版でビルドする
+              build_success="$(echo "$detail" | jq \
+                --arg wf "$BUILD_WORKFLOW_NAME" --arg job "$BUILD_JOB_NAME" '
+                [(.statusCheckRollup // [])[]
+                 | select(.workflowName == $wf and .name == $job)
+                 | select(((.conclusion // "") | ascii_upcase) == "SUCCESS")] | length')"
+              require_number "$build_success" 'build_success' || exit 0
+              if [ "$build_success" -eq 0 ]; then
+                notify "PR #${number} ${title} を見送りました。${BUILD_WORKFLOW_NAME} が成功していません（翌営業日に再試行。失敗が確定ならActionsで再実行）" "$url"
+                exit 0
+              fi
+
+              unfinished_checks="$(echo "$detail" | jq '
+                [(.statusCheckRollup // [])[]
+                 | (.conclusion // .state // "") | ascii_upcase
+                 | select(. != "SUCCESS" and . != "NEUTRAL" and . != "SKIPPED")] | length')"
+              require_number "$unfinished_checks" 'unfinished_checks' || exit 0
+              if [ "$unfinished_checks" -ne 0 ]; then
+                notify "PR #${number} ${title} を見送りました。未完了か失敗のチェックがあります（翌営業日に再試行）" "$url"
+                exit 0
+              fi
+
+              # 競合・陳腐化はCIから直さない（ブランチへ書き込むと以後のrunが承認待ちになり、マージできなくなる）
+              if [ "$merge_state" = 'DIRTY' ] || [ "$merge_state" = 'BEHIND' ]; then
+                notify "PR #${number} ${title} を見送りました。masterと競合しているか古くなっています (state=${merge_state})。PRとブランチを消すと翌日作り直されます" "$url"
+                exit 0
+              fi
+
+              # 「変更を要求」も人が止めたものとして扱う
+              if [ "$review_decision" = 'CHANGES_REQUESTED' ]; then
+                notify "PR #${number} ${title} を見送りました。変更が要求されています（翌営業日に再試行）" "$url"
+                exit 0
+              fi
+
+              # 承認済みなら重ねない
+              if [ "$review_decision" != 'APPROVED' ]; then
+                if ! approve_error="$(gh pr review --approve "$url" 2>&1)"; then
+                  notify "PR #${number} ${title} を見送りました。承認に失敗しました（翌営業日に再試行）" "$url" "" "$approve_error"
+                  exit 0
+                fi
+              fi
+
+              # 判定後にheadが動いていたらマージしない
+              if error="$(gh pr merge --rebase --match-head-commit "$head_sha" "$url" 2>&1)"; then
+                gh pr edit "$url" --remove-label "$LABEL_NAME"
+                # GITHUB_TOKEN のマージではブランチが自動削除されない。残ると切り戻し後に同じ版のPRが作られない
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${head_ref}" > /dev/null \
+                  || echo "::warning::マージ済みのブランチ ${head_ref} を削除できませんでした"
+                notify "PR #${number} ${title} を自動マージしました" "$url"
+                exit "$MERGED_EXIT_CODE"
+              else
+                notify "PR #${number} ${title} のマージに失敗しました（翌営業日に再試行）" "$url" "" "$error"
+              fi
+            ) || { [ "$?" -ne "$MERGED_EXIT_CODE" ] || break; }
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          EXPECTED_BASE: master
+
+      # Appトークンの発行失敗は上の処理で通知できない。処理ステップの失敗は通知済みのため除く
+      - name: 前段の失敗をSlackに通知
+        if: failure() && steps.process.outcome != 'failure'
+        run: |
+          text="$(printf '%s\n' \
+            "Node.jsの自動マージを中止しました。Appのトークンを発行できません（翌営業日に再試行）" \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          printf '%s\n' "$text"
+
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+            exit 0
+          fi
+
+          curl -sf --max-time 15 -X POST \
+            -H 'Content-Type: application/json' \
+            -d "$(printf '%s' "$text" | jq -Rs '{ text: . }')" \
+            "$SLACK_WEBHOOK_URL" \
+            || echo "::warning::Slack通知の送信に失敗しました"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

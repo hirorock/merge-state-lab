@@ -1,0 +1,51 @@
+name: Dependabot patch check
+
+# 本来のWFにある「自動マージ候補の予告通知」は動作確認に不要なため、ラベル付与のジョブだけを置く
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+env:
+  LABEL_NAME: auto-merge-scheduled
+  LABEL_COLOR: FBCA04
+  LABEL_DESCRIPTION: 自動マージ予定のDependabot PR（このPRを止めるならDraftに / 更新自体を止めるならdependabot.ymlのignore）
+
+jobs:
+  label:
+    if: |
+      github.repository == 'hirorock/merge-state-lab' &&
+      github.event_name == 'pull_request'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: 制御用ラベルを準備
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
+        run: |
+          gh label create "$LABEL_NAME" --force \
+            --repo "$GITHUB_REPOSITORY" \
+            --color "$LABEL_COLOR" \
+            --description "$LABEL_DESCRIPTION" \
+            || echo "::warning::制御用ラベルの作成・更新に失敗しました"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Dependabotメタデータ取得
+        id: metadata
+        if: github.event.pull_request.user.login == 'dependabot[bot]'
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: patch更新PRにラベルを付与
+        if: |
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.event.pull_request.base.ref == 'master' &&
+          steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        run: gh pr edit "$PR_URL" --add-label "$LABEL_NAME"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

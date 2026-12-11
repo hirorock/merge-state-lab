@@ -1,0 +1,289 @@
+name: WP core patch update
+
+on:
+  workflow_dispatch:
+
+# push と PR作成は GitHub App のトークンで行うため、GITHUB_TOKEN には何も渡さない。
+# permissions を明示すると未記載のスコープは none になる
+permissions: {}
+
+# 手動実行とscheduleが重なると、同じ対象版のブランチを2本作ろうとして push が競合する
+concurrency:
+  group: wp-core-patch-update
+
+env:
+  # 自動マージ予定であることを表す制御用ラベル。
+  # ワークフローをまたぐ変数の仕組みが無いため、wp-core-patch-notify.yml /
+  # wp-core-patch-merge.yml の同名の値と必ず揃えること
+  LABEL_NAME: wp-core-auto-merge-scheduled
+  LABEL_COLOR: FBCA04
+  # ラベルを外して止めようとする人がこの説明を見るため、正しい停止手段をここに書いておく
+  LABEL_DESCRIPTION: 自動マージ予定のWordPress本体patch更新PR（このPRを止めるならDraftに。新しい版が出ると置き換わる / 更新自体を止めるならこのワークフローをdisableに）
+  # 更新PRのブランチ名の接頭辞。merge WF が対象PRの絞り込みに使うため揃えること
+  BRANCH_PREFIX: wp-core-update
+
+jobs:
+  update:
+    # forkされたリポジトリでpushやPR作成が動かないようガードする。
+    # master以外のブランチにこのファイルがcherry-pickされた状態でworkflow_dispatchされても
+    # 実行自体をここで止め、baseをmaster固定にしたPRのheadが非masterのdispatch元と
+    # 食い違う（＝head/baseの出自が一致しない）事故を構造的に防ぐ
+    if: github.repository == 'hirorock/merge-state-lab' && github.ref_name == 'master'
+    # zipの展開と約3000ファイルのmd5照合を行うため ubuntu-slim は使わない
+    # （slimは1コア/5GBで、重いCI処理向けではないと公式に明記されている）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # PR作成者を GITHUB_TOKEN 以外の人格にするためのトークンを発行する。
+      # master は「自分が作成したPRは自分で承認できない」制約があるブランチ保護
+      # （required_approving_review_count: 1 / enforce_admins: true）のため、作成と承認を
+      # 別人格に分ける必要がある。npm側で Dependabot（GitHub App）が作り
+      # github-actions[bot] が承認しているのと同じ構図を、自前のAppで作る。
+      # PATではなくAppにしているのは、有効期限切れで更新が静かに止まらないようにするため
+      - name: GitHub Appのトークンを発行
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+        with:
+          # このトークンは .git に保存され、以降の push / ls-remote の認証にも使われる
+          token: ${{ steps.app-token.outputs.token }}
+          # 自動更新の対象パスだけをチェックアウトする。全体は277MB/19729ファイルあるのに対し
+          # 対象は63MB/3000ファイルで済む。速度だけでなく、wp-content/plugins や
+          # wp-content/themes がそもそも作業ツリーに存在しない＝壊しようがない、という
+          # 安全側の意味もある。cone modeではリポジトリルート直下のファイルは常に含まれる
+          sparse-checkout: |
+            .github
+            wp-admin
+            wp-includes
+            wp-content/languages
+
+      - name: 対象バージョンを解決
+        id: resolve
+        run: .github/scripts/wp-core/resolve-target-version.sh
+
+      # 同じ対象版のブランチが既にあれば、その日は何もしない。
+      # 毎日実行のため、これが無いと同じ更新のPRが日数分積み上がる
+      - name: 既に更新PRがあるか確認
+        id: existing
+        if: steps.resolve.outputs.target_version != ''
+        run: |
+          set -euo pipefail
+          branch="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null 2>&1; then
+            echo "${branch} は既に存在するため、今回は何もしません"
+            echo 'branch_exists=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'branch_exists=false' >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      - name: 本体を差し替え
+        id: apply
+        if: steps.resolve.outputs.target_version != '' && steps.existing.outputs.branch_exists == 'false'
+        run: |
+          .github/scripts/wp-core/apply-core-update.sh \
+            "$TARGET_VERSION" "$CURRENT_VERSION"
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+          WP_CORE_STAGE_LIST: ${{ runner.temp }}/stage-list.txt
+
+      - name: コミットしてpush
+        id: push
+        if: steps.resolve.outputs.target_version != '' && steps.existing.outputs.branch_exists == 'false'
+        run: |
+          set -euo pipefail
+
+          # コミットの著者をPR作成者と同じ人格に揃える。merge WF が
+          # 「PR作成者以外のcommitが混ざっていないこと」を確認する際の基準になる。
+          # Appのbotアカウントに解決される形式は <id>+<slug>[bot]@users.noreply.github.com で、
+          # idはbotアカウントのユーザーIDを引く必要がある（create-github-app-tokenの
+          # READMEが案内している手順）
+          login="${APP_SLUG}[bot]"
+          user_id="$(gh api "/users/${login}" --jq '.id')"
+          git config user.name "$login"
+          git config user.email "${user_id}+${login}@users.noreply.github.com"
+
+          # 触ったパスだけを明示的にstageする（apply-core-update.sh が書き出した一覧）
+          git add -A --pathspec-from-file="$WP_CORE_STAGE_LIST"
+
+          if git diff --cached --quiet; then
+            echo "::error::${TARGET_VERSION} への差し替えで変更が発生しませんでした" >&2
+            exit 1
+          fi
+
+          # コミットメッセージに課題番号を付けないのは、この更新が特定の課題の
+          # 作業ではなく自動生成されたものだから
+          message="$(printf '%s\n' \
+            "WordPressを${TARGET_VERSION}にアップデート" \
+            "" \
+            "- ${CURRENT_VERSION} から ${TARGET_VERSION} へのpatch更新" \
+            "- WP core patch update ワークフローによる自動生成" \
+            "- 公式のja版配布物で差し替え、checksums APIの全ファイル照合に通過している")"
+          git commit -m "$message"
+
+          git push origin "HEAD:refs/heads/${BRANCH_PREFIX}/${TARGET_VERSION}"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+          WP_CORE_STAGE_LIST: ${{ runner.temp }}/stage-list.txt
+
+      - name: 古い更新PRをクローズ
+        id: close
+        if: steps.push.outcome == 'success'
+        # より新しいpatchが出た場合、古い対象版のPRはもう不要。開いたままにすると
+        # 予告通知に並び続け、どちらがマージされるのか分からなくなる。
+        # Dependabot がグループPRを作り直したときに古いPRを superseded で閉じるのと同じ扱い。
+        # Draft も閉じる。残しても新しい版の自動マージは止まらず、戻すと古い版が対象に戻る。
+        # 失敗してもPR作成は止めず、次のステップで通知する
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          keep="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          numbers="$(gh pr list --repo "$GITHUB_REPOSITORY" --label "$LABEL_NAME" --state open \
+            --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"${BRANCH_PREFIX}/\")) | select(.headRefName != \"${keep}\") | .number")"
+          failed=''
+          for number in $numbers; do
+            echo "PR #${number} は ${TARGET_VERSION} のPRに置き換えられたためクローズします"
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --remove-label "$LABEL_NAME" || true
+            # ブランチも消す。残しておくと「既に更新PRがあるか確認」がそのブランチを見て
+            # 同じ対象版の更新を永久に作らなくなる
+            if ! gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "より新しいpatch ${TARGET_VERSION} の更新PRに置き換えられたためクローズします。"; then
+              failed="${failed} #${number}"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::古い更新PRの処理に失敗しました:${failed}" >&2
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      - name: 古い更新PRのクローズ失敗をSlackに通知
+        if: steps.close.outcome == 'failure'
+        run: |
+          .github/scripts/wp-core/notify-slack.sh \
+            "WordPress本体の古い更新PRを閉じられませんでした" \
+            "ログで対象を確認し、手で閉じてください" \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      - name: PRを作成してラベルを付与
+        id: pr
+        if: steps.push.outcome == 'success'
+        run: |
+          set -euo pipefail
+
+          body="$(.github/scripts/wp-core/render-pr-body.sh \
+            "$CURRENT_VERSION" "$TARGET_VERSION" "$DB_VERSION_CHANGED")"
+
+          url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base master \
+            --head "${BRANCH_PREFIX}/${TARGET_VERSION}" \
+            --title "WordPressを${TARGET_VERSION}にアップデート" \
+            --body "$body")"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+          # 初回はラベルが存在しないため毎回 --force で作る。--color を省くと作り直すたびに
+          # 色がランダムに変わる。冪等な前処理なので失敗しても続行し、ラベルが未作成のまま
+          # だった場合は次の --add-label が落ちて検出できる
+          gh label create "$LABEL_NAME" --force \
+            --repo "$GITHUB_REPOSITORY" \
+            --color "$LABEL_COLOR" \
+            --description "$LABEL_DESCRIPTION" \
+            || echo "::warning::制御用ラベルの作成・更新に失敗しました"
+
+          gh pr edit "$url" --add-label "$LABEL_NAME"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+          DB_VERSION_CHANGED: ${{ steps.apply.outputs.db_version_changed }}
+
+      - name: PR作成をSlackに通知
+        if: steps.pr.outcome == 'success'
+        run: |
+          .github/scripts/wp-core/notify-slack.sh \
+            "WordPress本体のpatch更新PRを作成しました（${CURRENT_VERSION} → ${TARGET_VERSION}）" \
+            "DBスキーマ版の変化: ${DB_VERSION_CHANGED}" \
+            "当日または次の営業日の9:12に自動マージします。止めるにはDraftに（新しい版が出ると置き換わる）。更新自体を止めるにはワークフローをdisableに" \
+            "" \
+            "$PR_URL"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+          DB_VERSION_CHANGED: ${{ steps.apply.outputs.db_version_changed }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+
+      # pushだけ成功してPR作成に失敗すると、翌日以降は「既に更新PRがあるか確認」が
+      # そのブランチを見て何もしなくなり、更新が永久に止まる。中途半端なブランチは消しておく。
+      # PRが作成できていた場合（ラベル付与だけ失敗した等）はブランチを消さない。
+      # 開いているPRのブランチを消すとPRごと閉じてしまうため、失敗を通知して人に委ねる
+      - name: 失敗時に作りかけのブランチを削除
+        id: cleanup
+        if: failure() && steps.push.outcome == 'success' && steps.pr.outputs.url == ''
+        run: |
+          branch="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          if ! git push origin --delete "$branch"; then
+            echo "::warning::作りかけのブランチ ${branch} を削除できませんでした"
+            echo "orphan_branch=${branch}" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      # 更新の生成に失敗したことに気付けないと、脆弱性が残ったまま放置される。
+      # 「更新が無かった」ときは通知しない（平常状態のため）。
+      #
+      # notify-slack.sh を呼ばずに通知処理を直書きしているのは、この通知が最後の砦であり
+      # 「リポジトリがチェックアウト済みであること」に依存させてはいけないため。
+      # Appトークンの発行はチェックアウトより前にあり、鍵の失効・未登録でそこが落ちると
+      # スクリプトはまだ存在しない。実際に踏むと exit 127 になり、
+      # 失敗しているのにSlackへ何も飛ばない状態になる。
+      # チェックアウト自体が失敗した場合も同じ理由でここへ来る
+      - name: 失敗をSlackに通知
+        if: failure()
+        run: |
+          # PR作成後の失敗は翌日に再試行されない
+          if [ "$LABEL_FAILED" = 'true' ]; then
+            head="WordPress本体の更新PRのラベル付与に失敗しました。PRにラベル ${LABEL_NAME} を付けてください（${PR_URL}）"
+          else
+            head="WordPress本体のpatch更新PRの生成に失敗しました（翌日に再試行します）"
+          fi
+          text="$(printf '%s\n' \
+            "$head" \
+            ${ORPHAN_BRANCH:+"ブランチ ${ORPHAN_BRANCH} を消せなかったため、手で消すまで再試行されません"} \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          printf '%s\n' "$text"
+
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+            exit 0
+          fi
+
+          curl -sf --max-time 15 -X POST \
+            -H 'Content-Type: application/json' \
+            -d "$(printf '%s' "$text" | jq -Rs '{ text: . }')" \
+            "$SLACK_WEBHOOK_URL" \
+            || echo "::warning::Slack通知の送信に失敗しました"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          ORPHAN_BRANCH: ${{ steps.cleanup.outputs.orphan_branch }}
+          LABEL_FAILED: ${{ steps.pr.outcome == 'failure' && steps.pr.outputs.url != '' }}
+          PR_URL: ${{ steps.pr.outputs.url }}

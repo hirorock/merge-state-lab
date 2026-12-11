@@ -1,0 +1,245 @@
+name: Node.js patch update
+
+on:
+  workflow_dispatch:
+
+# push と PR作成は GitHub App のトークンで行う
+permissions: {}
+
+# 手動実行とscheduleが重なると同じブランチのpushが競合する
+concurrency:
+  group: node-patch-update
+
+env:
+  # node-patch-merge.yml と揃えること
+  LABEL_NAME: node-auto-merge-scheduled
+  LABEL_COLOR: FBCA04
+  # ラベルを外して止めようとする人向けに、正しい止め方を書く
+  LABEL_DESCRIPTION: 自動マージ予定のNode.js更新PR（このPRを止めるならDraftに。新しい版が出ると置き換わる / 更新自体を止めるならこのワークフローをdisableに）
+  # node-patch-merge.yml と揃えること
+  BRANCH_PREFIX: node-update
+
+jobs:
+  update:
+    # forkやmaster以外での実行を止める
+    if: github.repository == 'hirorock/merge-state-lab' && github.ref_name == 'master'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      # GITHUB_TOKEN で作ったPRは承認できず、npm build check も起動しないためAppを使う。
+      # WordPress本体用のAppを共用する。止めると両方の自動更新が止まるため、分けたい要望が出たら
+      # Node専用のAppを作って参照名を差し替える
+      - name: GitHub Appのトークンを発行
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+        with:
+          # 以降の push / ls-remote もこのトークンで認証する
+          token: ${{ steps.app-token.outputs.token }}
+          # ルート直下の .node-version は cone mode で常に含まれる
+          sparse-checkout: |
+            .github
+
+      - name: 対象バージョンを解決
+        id: resolve
+        run: .github/scripts/node/resolve-target-version.sh
+
+      # 毎日実行のため、同じ版のPRを重ねて作らない
+      - name: 既に更新PRがあるか確認
+        id: existing
+        if: steps.resolve.outputs.target_version != ''
+        run: |
+          set -euo pipefail
+          branch="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          # 2 は「一致なし」。通信エラーをブランチ無しと扱わず、その場で落とす
+          status=0
+          git ls-remote --exit-code --heads origin "$branch" > /dev/null || status=$?
+          case "$status" in
+            0)
+              echo "${branch} は既に存在するため、今回は何もしません"
+              echo 'branch_exists=true' >> "$GITHUB_OUTPUT"
+              ;;
+            2)
+              echo 'branch_exists=false' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::${branch} の有無を確認できませんでした (exit=${status})" >&2
+              exit 1
+              ;;
+          esac
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      - name: .node-versionを書き換えてpush
+        id: push
+        if: steps.resolve.outputs.target_version != '' && steps.existing.outputs.branch_exists == 'false'
+        run: |
+          set -euo pipefail
+
+          # merge WF が「App以外のcommitが無いこと」を確認するため、著者をAppにする
+          login="${APP_SLUG}[bot]"
+          user_id="$(gh api "/users/${login}" --jq '.id')"
+          git config user.name "$login"
+          git config user.email "${user_id}+${login}@users.noreply.github.com"
+
+          printf '%s\n' "$TARGET_VERSION" > .node-version
+          git add .node-version
+
+          if git diff --cached --quiet; then
+            echo "::error::${TARGET_VERSION} への書き換えで変更が発生しませんでした" >&2
+            exit 1
+          fi
+
+          # 自動生成のため課題番号は付けない
+          message="$(printf '%s\n' \
+            "Node.jsを${TARGET_VERSION}にアップデート" \
+            "" \
+            "- ${CURRENT_VERSION} から ${TARGET_VERSION} への更新" \
+            "- Node.js patch update ワークフローによる自動生成")"
+          git commit -m "$message"
+
+          git push origin "HEAD:refs/heads/${BRANCH_PREFIX}/${TARGET_VERSION}"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+
+      - name: PRを作成してラベルを付与
+        id: pr
+        if: steps.push.outcome == 'success'
+        run: |
+          set -euo pipefail
+
+          body="$(.github/scripts/node/render-pr-body.sh \
+            "$CURRENT_VERSION" "$TARGET_VERSION")"
+
+          url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base master \
+            --head "${BRANCH_PREFIX}/${TARGET_VERSION}" \
+            --title "Node.jsを${TARGET_VERSION}にアップデート" \
+            --body "$body")"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+          # 初回はラベルが無いため毎回作る
+          gh label create "$LABEL_NAME" --force \
+            --repo "$GITHUB_REPOSITORY" \
+            --color "$LABEL_COLOR" \
+            --description "$LABEL_DESCRIPTION" \
+            || echo "::warning::制御用ラベルの作成・更新に失敗しました"
+
+          gh pr edit "$url" --add-label "$LABEL_NAME"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+
+      # 予告の通知を兼ねる
+      - name: PR作成をSlackに通知
+        if: steps.pr.outcome == 'success'
+        run: |
+          .github/scripts/wp-core/notify-slack.sh \
+            "Node.jsの更新PRを作成しました（${CURRENT_VERSION} → ${TARGET_VERSION}）" \
+            "営業日11:30に自動マージします。止めるにはDraftに（新しい版が出ると置き換わる）。更新自体を止めるにはワークフローをdisableに" \
+            "" \
+            "$PR_URL"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+          CURRENT_VERSION: ${{ steps.resolve.outputs.current_version }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+
+      - name: 古い更新PRをクローズ
+        id: close
+        if: steps.pr.outcome == 'success'
+        # 新しいPRを作れてから閉じる（先に閉じると、作成失敗の日にPRが無くなる）。
+        # Draft も閉じる。残しても新しい版の自動マージは止まらず、戻すと古い版が対象に戻る。
+        # 失敗しても翌日は再試行されないため、ジョブは落とさず次のステップで通知する
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          keep="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          numbers="$(gh pr list --repo "$GITHUB_REPOSITORY" --label "$LABEL_NAME" --state open \
+            --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"${BRANCH_PREFIX}/\")) | select(.headRefName != \"${keep}\") | .number")"
+          failed=''
+          for number in $numbers; do
+            echo "PR #${number} は ${TARGET_VERSION} のPRに置き換えられたためクローズします"
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --remove-label "$LABEL_NAME" || true
+            # ブランチが残ると、その版のPRが二度と作られない
+            if ! gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "${TARGET_VERSION} の更新PRに置き換えたため閉じます。"; then
+              failed="${failed} #${number}"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::古い更新PRのクローズに失敗しました:${failed}" >&2
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      - name: 古い更新PRのクローズ失敗をSlackに通知
+        if: steps.close.outcome == 'failure'
+        run: |
+          .github/scripts/wp-core/notify-slack.sh \
+            "Node.jsの古い更新PRを閉じられませんでした（${TARGET_VERSION} のPRは作成済み）" \
+            "ログで対象を確認し、手で閉じてください" \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      # ブランチが残ると翌日以降PRが作られないため消す。PRを作れていたら消さない
+      - name: 失敗時に作りかけのブランチを削除
+        id: cleanup
+        if: failure() && steps.push.outcome == 'success' && steps.pr.outputs.url == ''
+        run: |
+          branch="${BRANCH_PREFIX}/${TARGET_VERSION}"
+          if ! git push origin --delete "$branch"; then
+            echo "::warning::作りかけのブランチ ${branch} を削除できませんでした"
+            echo "orphan_branch=${branch}" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TARGET_VERSION: ${{ steps.resolve.outputs.target_version }}
+
+      # Appトークンやチェックアウトの失敗でも通知できるよう、スクリプトを使わず直書きする
+      - name: 失敗をSlackに通知
+        if: failure()
+        run: |
+          # PR作成後の失敗は翌日に再試行されない
+          if [ "$LABEL_FAILED" = 'true' ]; then
+            head="Node.jsの更新PRのラベル付与に失敗しました。PRにラベル ${LABEL_NAME} を付け、古い更新PRがあれば閉じてください（${PR_URL}）"
+          else
+            head="Node.jsの更新PRの作成に失敗しました（翌日に再試行します）"
+          fi
+          text="$(printf '%s\n' \
+            "$head" \
+            ${ORPHAN_BRANCH:+"ブランチ ${ORPHAN_BRANCH} を消せなかったため、手で消すまで再試行されません"} \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          printf '%s\n' "$text"
+
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+            exit 0
+          fi
+
+          curl -sf --max-time 15 -X POST \
+            -H 'Content-Type: application/json' \
+            -d "$(printf '%s' "$text" | jq -Rs '{ text: . }')" \
+            "$SLACK_WEBHOOK_URL" \
+            || echo "::warning::Slack通知の送信に失敗しました"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          ORPHAN_BRANCH: ${{ steps.cleanup.outputs.orphan_branch }}
+          LABEL_FAILED: ${{ steps.pr.outcome == 'failure' && steps.pr.outputs.url != '' }}
+          PR_URL: ${{ steps.pr.outputs.url }}

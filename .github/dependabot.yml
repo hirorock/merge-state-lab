@@ -1,0 +1,40 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      # 更新確認・PR作成は全日（土日祝を含む）に行う。interval: daily は名前に反して月〜金しか
+      # 実行されない仕様のため（土日はrunが作られない）、曜日を
+      # 制約しない cron を使う。曜日で絞るのは自動マージ側のcron（土日を除外）だけでよい。
+      # 祝日・年末年始も更新確認とPR作成は走る。営業日でない日にマージしないための判定は
+      # 自動マージ側のgateジョブ（business-day.yml）が実行時に行うため、こちらでは絞らない。
+      # 時刻を明示するのは、既定ではDependabotが実行時刻をランダムに割り当てるため。PR作成が
+      # 予告（07:00）とマージ（10:00）の間に入ると、予告に載らないままマージされる。
+      # タイムゾーンはcron文字列に埋め込めず schedule.timezone で指定する仕様。未指定（＝UTC）
+      # にしてActionsのcronと基準を揃える。UTCとJSTで曜日がずれない上限は UTC 14:59 = JST 23:59
+      # だが、日付境界に余裕を持たせて UTC 14:00 とする。
+      # 前日 JST 23:00 にPR作成 → 翌07:00に予告 → 10:00にマージ（予告とマージは翌日が営業日のときだけ）
+      interval: cron
+      cronjob: "0 14 * * *"
+    target-branch: master
+    open-pull-requests-limit: 5
+    # labels: は書かない。書くとDependabotの既定ラベルを置き換えてしまい、
+    # 指定したラベルがリポジトリに無い場合は付与されず警告コメントだけが残る。
+    # 書かなければ dependencies とエコシステム別ラベル（npmは javascript）を
+    # Dependabot が必要に応じて自動作成して付けるため、事前のラベル作成が不要になる。
+    # なお patch / minor / major のラベルは自動作成されない
+    groups:
+      # patch更新はすべて1つのPR（ブランチ）にまとめる。
+      # 個別PRにすると1本マージした時点で残りがpackage-lock.jsonで軒並み競合し、
+      # 自動マージが毎回競合解消待ちで止まるため
+      patch-updates:
+        applies-to: version-updates
+        update-types:
+          - "patch"
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

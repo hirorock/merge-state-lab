@@ -1,0 +1,385 @@
+name: WP core patch merge
+
+on:
+  workflow_dispatch:
+
+# 手動実行とscheduleが重なると同じPRに2つのrunが走る。--match-head-commit があるため
+# 二重マージは起きないが、後からマージしようとした側が「自動マージに失敗しました」という
+# 誤った通知を出すため、同時実行を1本に制限する（既定でキャンセルはせず後続を待たせる）
+concurrency:
+  group: wp-core-patch-merge
+
+# permissionsを明示すると未記載のスコープはnoneになる。statusCheckRollupの取得には
+# checks / statuses / actions の3つがすべて必要で、1つでも欠けるとGraphQLが
+# "Resource not accessible by integration" を返し、チェック結果を検証できないままになる
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: read
+
+env:
+  # wp-core-patch-update.yml / wp-core-patch-notify.yml の同名の値と必ず揃えること
+  LABEL_NAME: wp-core-auto-merge-scheduled
+  BRANCH_PREFIX: wp-core-update
+
+jobs:
+  # 祝日・年末年始に本番デプロイしないための営業日判定（詳細はdependabot-patch-merge.ymlの
+  # 同名ジョブのコメント参照）。判定不能時の通知はdependabot-patch-merge.yml側が担うため
+  # （同じ理由の通知が2本飛ばないよう、notify_on_failureをtrueにするWFは1本に絞る運用）、
+  # 当WFはnotify_on_failure既定のfalseのまま・secretsも渡さない
+  gate:
+    if: github.repository == 'hirorock/merge-state-lab' && github.ref_name == 'master'
+    uses: ./.github/workflows/business-day.yml
+
+  merge:
+    needs: gate
+    # forkされたリポジトリで承認・マージが動かないようガードする。
+    # master以外のブランチにこのファイルがcherry-pickされた状態でworkflow_dispatchされても
+    # 実行自体をここで止め、head/baseの出自がmaster以外になる余地を無くす。
+    # あわせて、gateが営業日と判定したときだけマージする。判定不能でgateが失敗した場合は
+    # needsによりこのジョブごとskipされるため、if:にneeds.gate.resultは書かなくてよい
+    if: |
+      github.repository == 'hirorock/merge-state-lab' &&
+      github.ref_name == 'master' &&
+      needs.gate.outputs.is_business_day == 'true'
+    # 対象PRがあるときに約3000ファイルのmd5照合を行うため ubuntu-slim は使わない
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+        with:
+          # 照合対象のパスだけをチェックアウトする（全体277MBに対し63MB）。
+          # cone modeではリポジトリルート直下のファイルは常に含まれる
+          sparse-checkout: |
+            .github
+            wp-admin
+            wp-includes
+            wp-content/languages
+
+      - name: 検証スクリプトを退避
+        # 検証に使うスクリプトがPRの内容で差し替わらないようbase側のものを控えておく。
+        # PRの変更ファイルは後段のゲートで本体パスだけに制限しているが、
+        # 「検証する側のコードはPRから独立している」ことは構造で担保しておきたい
+        run: cp -a .github/scripts/wp-core "${RUNNER_TEMP}/wp-core-scripts"
+
+      # 期待する作成者をワークフローにハードコードせず、更新PRを作っているAppに名乗らせる。
+      # Appを差し替えても両ワークフローが自動で揃う。ここでトークンの発行に失敗すれば
+      # ジョブごと落ちるので、鍵の失効に気付かないまま見送りが続くこともない。
+      # 承認・マージには使わない（Appが作ったPRをApp自身が承認するとGitHubに拒否されるため、
+      # 承認は GITHUB_TOKEN ＝ github-actions[bot] のまま）
+      - name: 更新PRを作成しているAppを特定
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+
+      - name: 自動マージ予定PRを処理
+        id: process
+        run: |
+          # 【重要】この set -e は下のPRごとのループには効かない。bashはサブシェルが `||` リストの
+          # 左辺にあると内部全体で set -e を抑止するため、`( ... ) || true` の中では再宣言しても
+          # 復旧しない。各ゲートは明示的に値を検証して見送りへ倒すこと（fail-closed）
+          set -euo pipefail
+
+          notify() { "${RUNNER_TEMP}/wp-core-scripts/notify-slack.sh" "$@"; }
+
+          # Appのslugが取れないと作成者ゲートが全PRをスキップし、Slackにも何も出ないまま
+          # 「今日は対象が無かった」ように見えてしまう。判定材料が無い状態は明示的に落とす
+          if [ -z "${APP_SLUG:-}" ]; then
+            notify "更新PRを作成しているAppを特定できなかったため、本日の自動マージを実行できませんでした（ラベルを残し次日に再試行します）"
+            exit 1
+          fi
+
+          # 一覧の取得に失敗するとその日は1件もマージされない。個別PRの見送りと違って
+          # ループに入る前に落ちるためnotifyを通らず、Slackには何も出ないまま静かに終わる。
+          # 影響が最も大きいケースなので、ここだけは明示的に通知してから失敗させる
+          if ! prs_json="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --label "$LABEL_NAME" \
+            --state open \
+            --json number,url,title,isDraft,author,baseRefName,headRefName 2>&1)"; then
+            notify "WordPress本体の自動マージ対象PRの一覧を取得できなかったため、本日の自動マージを実行できませんでした（ラベルを残し次日に再試行します）" "" "$prs_json"
+            exit 1
+          fi
+
+          # 取得できても壊れたJSONだと以降の判定が成り立たないため、件数が数値で取れることまで確認する
+          count="$(echo "$prs_json" | jq 'length' 2>/dev/null || true)"
+          case "$count" in
+            '' | *[!0-9]*)
+              notify "WordPress本体の自動マージ対象PRの一覧を解釈できなかったため、本日の自動マージを実行できませんでした（ラベルを残し次日に再試行します）" "" "$prs_json"
+              exit 1
+              ;;
+          esac
+
+          # 0件のときは意図的に通知しない（理由は notify WF の同じ分岐のコメント）
+          if [ "$count" -eq 0 ]; then
+            echo "自動マージ対象のPRはありません"
+            exit 0
+          fi
+
+          # 1件の失敗・Draft化が他のPRの処理を止めないよう、PRごとにサブシェルで実行する
+          echo "$prs_json" | jq -c '.[]' | while read -r pr; do
+            (
+              number="$(echo "$pr" | jq -r '.number')"
+              url="$(echo "$pr" | jq -r '.url')"
+              title="$(echo "$pr" | jq -r '.title')"
+              is_draft="$(echo "$pr" | jq -r '.isDraft')"
+              is_bot="$(echo "$pr" | jq -r '.author.is_bot')"
+              author="$(echo "$pr" | jq -r '.author.login')"
+              base_ref="$(echo "$pr" | jq -r '.baseRefName')"
+              head_ref="$(echo "$pr" | jq -r '.headRefName')"
+
+              # Draft化は人手による停止シグナルのためスキップする
+              if [ "$is_draft" = 'true' ]; then
+                echo "PR #${number} はDraftのためスキップします"
+                exit 0
+              fi
+
+              # 制御用ラベルは人手でも付けられるため、作成者が更新用Appであることを必ず確認する。
+              # loginの表記はAPIによって app/<slug> と <slug>[bot] に割れるため is_bot を主判定にする
+              if [ "$is_bot" != 'true' ] \
+                || { [ "$author" != "app/${APP_SLUG}" ] && [ "$author" != "${APP_SLUG}[bot]" ]; }; then
+                echo "PR #${number} は更新用Appの作成ではないためスキップします (author=${author})"
+                exit 0
+              fi
+
+              # 対象版はブランチ名から取る。ラベルは人手でも付けられるため、
+              # 想定の命名でないブランチはここで弾く
+              case "$head_ref" in
+                "${BRANCH_PREFIX}/"*) target_version="${head_ref#"${BRANCH_PREFIX}/"}" ;;
+                *)
+                  echo "PR #${number} は更新ブランチではないためスキップします (head=${head_ref})"
+                  exit 0
+                  ;;
+              esac
+
+              # マージ先が master であることを確認する。master以外へマージすると
+              # 自動マージ＝即Dev/Stageデプロイになり、明示指示が必要という運用に反する
+              if [ "$base_ref" != "$EXPECTED_BASE" ]; then
+                notify "PR #${number} ${title} はマージ先が ${EXPECTED_BASE} ではないため自動マージを見送りました (base=${base_ref})" "$url"
+                exit 0
+              fi
+
+              # 取得に失敗した場合、以降の判定材料が空になり全ゲートが素通りしてしまうため、
+              # 失敗・欠落は必ずここで検出して見送る（fail-closed）
+              if ! detail="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                --json headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,changedFiles 2>&1)"; then
+                notify "PR #${number} ${title} の情報取得に失敗したため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$detail"
+                exit 0
+              fi
+
+              # 数値ゲートに空文字が渡ると `[: : integer expression expected` となり
+              # 条件全体がfalse扱いになって検証を通過してしまう。必ず数値であることを確認する
+              require_number() {
+                case "$1" in
+                  '' | *[!0-9]*)
+                    notify "PR #${number} ${title} の判定値($2)を取得できなかったため自動マージを見送りました" "$url"
+                    return 1
+                    ;;
+                esac
+              }
+
+              head_sha="$(echo "$detail" | jq -r '.headRefOid // empty')"
+              merge_state="$(echo "$detail" | jq -r '.mergeStateStatus // empty')"
+              review_decision="$(echo "$detail" | jq -r '.reviewDecision // empty')"
+
+              if [ -z "$head_sha" ] || [ -z "$merge_state" ]; then
+                notify "PR #${number} ${title} の状態を取得できなかったため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              # .files と同様に .commits もGraphQL側で打ち切られうるが、こちらは
+              # .changedFiles に相当する総数を gh が返さないため、下の変更ファイルゲートで
+              # やっている件数突合が使えない。打ち切られた分に人手のcommitが混ざっていると
+              # 下のforeign_commitsは素通りする。
+              # 更新PRは apply-core-update.sh が git commit を1回しか呼ばず、既に同じ対象版の
+              # ブランチがある日は何もしない（wp-core-patch-update.yml）ため常に1コミット。
+              # 総数が取れない以上、件数を1に固定するのが確実
+              commits_count="$(echo "$detail" | jq '.commits | length')"
+              require_number "$commits_count" 'commits_count' || exit 0
+              if [ "$commits_count" -ne 1 ]; then
+                notify "PR #${number} ${title} はコミット数が想定(1件)と異なるため自動マージを見送りました (${commits_count}件)" "$url"
+                exit 0
+              fi
+
+              # 更新ブランチに人手のcommitが積まれていないことを確認する。
+              # loginを解決できないcommitも安全側に倒して対象外にする
+              foreign_commits="$(echo "$detail" | jq \
+                --arg app "app/${APP_SLUG}" --arg bot "${APP_SLUG}[bot]" '
+                [.commits[].authors[] | select(.login != $app and .login != $bot)] | length')"
+              require_number "$foreign_commits" 'foreign_commits' || exit 0
+              if [ "$foreign_commits" -ne 0 ]; then
+                notify "PR #${number} ${title} に更新用App以外のcommitが含まれるため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              # --- 変更ファイルが本体の対象パスだけであることを確認する ---
+              # 許可するのは wp-admin/ wp-includes/ wp-content/languages/ 配下と、
+              # 公式配布物に含まれるルート直下のファイルだけ。
+              # wp-config.php は公式配布物に含まれないためこの一覧に入らず、必ず弾かれる。
+              # コアからファイルが削除された場合もここで弾かれて見送りになるが、系列内の
+              # patch更新では起きないうえ、起きたときは人が確認すべき変更なのでそれでよい
+              allowed_root="${RUNNER_TEMP}/allowed-root-${number}.txt"
+              if ! "${RUNNER_TEMP}/wp-core-scripts/list-allowed-root-paths.sh" \
+                    "$target_version" > "$allowed_root"; then
+                notify "PR #${number} ${title} の対象パス一覧を取得できなかったため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # gh pr view --json files はGraphQL側で先頭100件までしか返らない（確認済み）。
+              # 101件目以降に本体以外のファイルが混ざっていても素通りしてしまうため、
+              # 変更ファイル総数（changedFiles）と実際に取得できた件数が一致することを
+              # 確認する。.files が欠落・null等でjqが失敗した場合も -e により検出する
+              changed_files="$(echo "$detail" | jq '.changedFiles')"
+              require_number "$changed_files" 'changedFiles' || exit 0
+
+              if ! files_list="$(echo "$detail" | jq -re '.files[].path' 2>&1)"; then
+                notify "PR #${number} ${title} の変更ファイル一覧を取得できなかったため自動マージを見送りました" "$url" "" "$files_list"
+                exit 0
+              fi
+              files_count="$(printf '%s\n' "$files_list" | grep -c .)"
+              if [ "$files_count" -ne "$changed_files" ]; then
+                notify "PR #${number} ${title} の変更ファイル一覧を全件取得できなかったため自動マージを見送りました (${files_count}/${changed_files}件)" "$url"
+                exit 0
+              fi
+
+              disallowed="$(printf '%s\n' "$files_list" \
+                | grep -vE '^(wp-admin|wp-includes|wp-content/languages)/' \
+                | { grep -vxF -f "$allowed_root" || true; })"
+              if [ -n "$disallowed" ]; then
+                notify "PR #${number} ${title} に本体以外のファイル変更が含まれるため自動マージを見送りました" "$url" "" "$disallowed"
+                exit 0
+              fi
+
+              # UNKNOWN はGitHubがマージ可否を計算中の状態。競合とは違い「まだ判定できていない」
+              # だけなので、理由を書き分けて次日に再試行する。
+              # このゲートはチェック結果の判定より前に置くこと。判定中は statusCheckRollup が
+              # 空になる窓があり、先に評価すると健全なPRを誤診する
+              if [ "$merge_state" = 'UNKNOWN' ]; then
+                notify "PR #${number} ${title} はマージ可否の判定中のため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # 未完了・失敗のチェックが無いことを確認する。
+              # npm側と違い「特定のビルド検証WFがSUCCESSであること」は条件にしない。
+              # 本体更新は package.json を触らないため npm build check は paths で必ずskipされ、
+              # 存在を期待できないため。本体の妥当性は下の公式配布物との再照合で担保する
+              unfinished_checks="$(echo "$detail" | jq '
+                [(.statusCheckRollup // [])[]
+                 | (.conclusion // .state // "") | ascii_upcase
+                 | select(. != "SUCCESS" and . != "NEUTRAL" and . != "SKIPPED")] | length')"
+              require_number "$unfinished_checks" 'unfinished_checks' || exit 0
+              if [ "$unfinished_checks" -ne 0 ]; then
+                notify "PR #${number} ${title} はチェックが未完了または失敗のため自動マージを見送りました（ラベルを残し次日に再試行します）。失敗で確定している場合はhead SHAが変わらなければ翌日も同じ結果になるため、Actionsで該当チェックを再実行してください" "$url"
+                exit 0
+              fi
+
+              # --- 公式配布物との再照合（npm側の「ビルド検証SUCCESS」に相当する中核のゲート） ---
+              # 生成時にも照合しているが、その結果はマージ側からは見えない。
+              # マージ直前のこの再照合を唯一の防波堤にする
+              if ! fetch_error="$(git fetch --depth 1 --quiet origin "refs/pull/${number}/head" 2>&1)"; then
+                notify "PR #${number} ${title} の内容を取得できなかったため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$fetch_error"
+                exit 0
+              fi
+              fetched_sha="$(git rev-parse FETCH_HEAD)"
+              if [ "$fetched_sha" != "$head_sha" ]; then
+                notify "PR #${number} ${title} は判定中にheadが動いたため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+              # このサブシェル内ではset -eが効かないため（冒頭の注記参照）、失敗すると
+              # 前回のPRやsparse-checkout直後の古い作業ツリーのまま以降の照合が進んでしまう
+              if ! checkout_error="$(git checkout --quiet --force --detach FETCH_HEAD 2>&1)"; then
+                notify "PR #${number} ${title} の作業ツリー取得に失敗したため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$checkout_error"
+                exit 0
+              fi
+
+              # ブランチ名から取った対象版と、実際に入っている本体の版が一致することを確認する
+              actual_version="$(awk -F"'" '/^\$wp_version = /{ print $2; exit }' wp-includes/version.php)"
+              if [ "$actual_version" != "$target_version" ]; then
+                notify "PR #${number} ${title} はブランチ名の対象版(${target_version})と本体の版(${actual_version})が一致しないため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              if ! verify_output="$("${RUNNER_TEMP}/wp-core-scripts/verify-core-checksums.sh" "$target_version" 2>&1)"; then
+                notify "PR #${number} ${title} が公式配布物と一致しなかったため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$verify_output"
+                exit 0
+              fi
+              echo "$verify_output"
+
+              # 競合・陳腐化はCIから触らない。更新ブランチへ書き込むと、以後そのPRのrunが
+              # 承認待ちで終端して恒久的にマージ不能になるため。競合したPRは翌日の更新WFが
+              # 同じ対象版のブランチを作り直すのを待つ。
+              # DIRTY は競合、BEHIND は陳腐化で意味が違うため通知にstateを載せる
+              if [ "$merge_state" = 'DIRTY' ] || [ "$merge_state" = 'BEHIND' ]; then
+                notify "PR #${number} ${title} はdefaultブランチと競合または陳腐化しているため自動マージを見送りました (state=${merge_state})。解消しない場合はPRとブランチを削除すると、翌日の更新ワークフローが作り直します" "$url"
+                exit 0
+              fi
+
+              # 人が「変更を要求」で止めた場合。ここで承認を足してもPRはBLOCKEDのままマージは
+              # 失敗するため、Draftと同じ停止シグナルとして扱って見送る
+              if [ "$review_decision" = 'CHANGES_REQUESTED' ]; then
+                notify "PR #${number} ${title} は変更が要求されているため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # 前日までの失敗で既に承認済みの場合に承認を重複させない。
+              # 承認の失敗も明示的に検出する。見逃すと後続のマージが「review required」で落ち、
+              # 真因が承認側にあることが通知から読み取れないまま毎日同じ失敗を繰り返す
+              if [ "$review_decision" != 'APPROVED' ]; then
+                if ! approve_error="$(gh pr review --approve "$url" 2>&1)"; then
+                  notify "PR #${number} ${title} の自動承認に失敗したため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$approve_error"
+                  exit 0
+                fi
+              fi
+
+              # 上記の判定に使ったhead SHAを固定してマージし、判定〜マージ間にheadが動いた場合は失敗させる
+              if error="$(gh pr merge --rebase --match-head-commit "$head_sha" "$url" 2>&1)"; then
+                gh pr edit "$url" --remove-label "$LABEL_NAME"
+                notify "PR #${number} ${title} を自動マージしました" "$url"
+              else
+                # 失敗時はラベルを残し、次日の06:12/09:12のサイクルで再試行させる
+                notify "PR #${number} ${title} の自動マージに失敗しました（ラベルを残し次日に再試行します）" "$url" "" "$error"
+              fi
+            ) || true
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          # github.ref_name（実行時のブランチ）に依存すると、このワークフローが
+          # master以外のブランチへcherry-pickされた状態でworkflow_dispatchされた場合に
+          # 「マージ先はmaster」という上のコメントの保証が実質的に無効化されるため固定する
+          EXPECTED_BASE: master
+
+      # 処理ステップに入る前（チェックアウト・スクリプトの退避・Appトークンの発行）で落ちると、
+      # 見送り理由を通知する仕組みがどれも動かず、自動マージが毎平日黙って止まる。
+      # Appの鍵の失効・未登録がこの経路に入る。
+      # 処理ステップ自身の失敗を除外しているのは、そちらは中で理由を通知済みで二重に鳴らさないため。
+      # 通知処理を直書きしているのは、チェックアウトの失敗でもここへ来るため
+      # （$RUNNER_TEMP に退避したスクリプトの存在に依存させられない）
+      - name: 前段の失敗をSlackに通知
+        if: failure() && steps.process.outcome != 'failure'
+        run: |
+          text="$(printf '%s\n' \
+            "WordPress本体の自動マージを実行できませんでした（ラベルを残し次日に再試行します）" \
+            "Appのトークン発行またはリポジトリの取得に失敗しています" \
+            "" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          printf '%s\n' "$text"
+
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+            exit 0
+          fi
+
+          curl -sf --max-time 15 -X POST \
+            -H 'Content-Type: application/json' \
+            -d "$(printf '%s' "$text" | jq -Rs '{ text: . }')" \
+            "$SLACK_WEBHOOK_URL" \
+            || echo "::warning::Slack通知の送信に失敗しました"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,255 @@
+name: Business day check
+
+# 「その日が営業日か」だけを判定して返す再利用ワークフロー。
+# 営業日 = 平日 − 祝日 − 会社休日（年末年始等）。
+#
+# 使い方（呼び出し側）:
+#   jobs:
+#     gate:
+#       uses: ./.github/workflows/business-day.yml
+#     main:
+#       needs: gate
+#       if: needs.gate.outputs.is_business_day == 'true'
+#
+# ローカルの composite action と違い uses: ./.github/workflows/*.yml はGitHub側で解決されるため、
+# 呼び出し側にも当WFにも actions/checkout が要らない。check / merge WF の
+# 「checkoutもsetup-nodeもしないから ubuntu-slim で数秒」という設計を崩さずに済む。
+#
+# 判定は自己完結させる。土日・祝日・会社休日をすべてここで見るため、平日cronを持たないWFにも
+# そのまま差し込める。呼び出し側cronの曜日指定は「無駄な起動を減らす最適化」であって、
+# 営業日かどうかの正しさは当WFが担保する。
+#
+# 判定ロジックはこの1ファイルに集約する（判定の断片を呼び出し側へ置かない）。
+# 毎日運用へ切り替える・年末年始だけ止める等の運用変更が必要になったら、直すのはこのファイルだけで、
+# 呼び出し側の needs: / if: は is_business_day == 'true' のまま変えなくてよい。
+# 将来このリポジトリ以外でも使うことになった場合は、別リポジトリの composite action へ
+# この中身ごと切り出すのが上位互換になる（外部リポジトリのactionはランナーが自動取得するため
+# checkout不要。composite actionを見送った理由「checkout必須」はローカルactionに限った話）。
+on:
+  # 呼び出し側WFのgateジョブから使う経路
+  workflow_call:
+    inputs:
+      check_date:
+        description: "判定日をJST基準の YYYY-MM-DD で上書きする（省略時は実行時点のJST日付）"
+        required: false
+        type: string
+        default: ""
+      notify_on_failure:
+        description: "判定不能時にSlackへも通知するか（false なら ::error:: のみ。二重通知を避けるため通知するWFを1本に絞る）"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      SLACK_WEBHOOK_URL:
+        description: "判定不能時の通知先。渡さなければ ::error:: アノテーションだけを出す"
+        required: false
+    outputs:
+      is_business_day:
+        description: "営業日なら 'true'、土日・祝日・会社休日なら 'false'"
+        value: ${{ jobs.check.outputs.is_business_day }}
+      reason:
+        description: "営業日でない理由。business_day / weekend / holiday / company_holiday のいずれか"
+        value: ${{ jobs.check.outputs.reason }}
+  # 単体で手動実行して判定結果を確かめる経路。祝日や年末年始の挙動を、その日が来るのを待たずに
+  # check_date 指定で確認できるようにするため、workflow_call と同名の入力を二重に宣言する
+  # （inputsはトリガーごとに別定義が必要）
+  workflow_dispatch:
+    inputs:
+      check_date:
+        description: "判定日をJST基準の YYYY-MM-DD で上書きする（省略時は実行時点のJST日付）"
+        required: false
+        type: string
+        default: ""
+      notify_on_failure:
+        description: "判定不能時にSlackへも通知するか"
+        required: false
+        type: boolean
+        default: false
+
+# 祝日データの読み出しは Contents API の read だけで足りる。
+# permissions を明示すると未記載のスコープは none になるため、必要な分だけ書く。
+# 呼び出された側の permissions は呼び出し側を超えられないが、check WF（contents: read）/
+# merge WF（contents: write）のどちらもこれを満たす
+permissions:
+  contents: read
+
+env:
+  # 判定が読むデータの置き場。ワークフロー本体は .github/workflows/ 直下から動かせない
+  # （GitHubが直下しか走査しないため）が、データは予約ディレクトリを避けてここに置く。
+  # .github/workflows/ 配下のファイルを GITHUB_TOKEN で更新するには workflows: write が
+  # 必要になるため、同期WFのbotコミットが引っかかる懸念を構造的に外している
+  BUSINESS_DAY_DIR: .github/business-day
+  # 会社休日（年末年始とその他の特別休業日）。祝日ではないが自動マージもしない。
+  # 同期元となる外部データが無いため同期WFの対象外で、人が手で追加する。
+  # 将来この判定を別リポジトリのactionへ切り出す際は、会社休日だけを利用側リポジトリに残して
+  # 入力で受け取る形にするため、パスの参照箇所をここ1つに閉じておく
+  COMPANY_HOLIDAYS_FILE: company-holidays.json
+
+jobs:
+  check:
+    # forkガードは意図的に置かない。ここは読み取りしかせず害が無い。
+    # 逆にリポジトリ名を書くと、名前が変わったときにゲートが黙って false を返し、
+    # 失敗も通知も出ないまま後続が止まり続ける（気付く手段が無いのが厄介）。
+    # forkで動かしたくない処理は呼び出し側のジョブでガードすること
+    runs-on: ubuntu-slim
+    # gh / jq / curl だけで数秒で終わる。ハングしたrunがランナーを占有し続けないための上限
+    timeout-minutes: 5
+    outputs:
+      is_business_day: ${{ steps.decide.outputs.is_business_day }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      # このステップには if: を付けないこと。github.event_name で絞ると手動実行時に
+      # outputs が空になり、後続ジョブが軒並み止まる
+      - name: 営業日か判定
+        id: decide
+        run: |
+          set -euo pipefail
+
+          # 判定不能で止まったことに誰も気付けないと、止まっていること自体が見えなくなる。
+          # notify_on_failure を渡された呼び出し側にはSlackでも知らせる（複数のWFから通知すると
+          # 同じ内容が何通も飛ぶため、通知する側は1本に絞る運用にしている）
+          notify() {
+            printf '%s\n' "$1"
+            if [ "${NOTIFY_ON_FAILURE:-}" != "true" ]; then
+              return 0
+            fi
+            if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+              echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+              return 0
+            fi
+            payload=$(printf '%s\n' "$1" | jq -Rs '{text: .}')
+            # --max-time を付けないとSlack側が応答しないときジョブのタイムアウトまで待ち続ける
+            curl -sf --max-time 15 -X POST -H "Content-Type: application/json" \
+              -d "$payload" "$SLACK_WEBHOOK_URL" \
+              || echo "::warning::Slack通知の送信に失敗しました"
+          }
+
+          # 判定日と根拠は必ずログに出す。予告やマージが動かなかった日の理由を後から追えるようにするため。
+          # 返すのは is_business_day と reason の2つだけ。reason は「営業日でない理由」を表す列挙
+          # （business_day / weekend / holiday / company_holiday）で、人が読む説明はログにだけ出す。
+          # 判定結果と障害を1つの列挙に混ぜないため、判定不能はここを通らずジョブごと失敗させる
+          # （下の fail_undetermined）
+          decide() {
+            echo "判定日: $today (JST) / 営業日: $1 / 理由: $2 / 説明: $3"
+            {
+              echo "is_business_day=$1"
+              echo "reason=$2"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          # 判定不能はジョブごと失敗させる。reason に error のような値を足して is_business_day=false
+          # を返す形にすると、呼び出し側が is_business_day だけを見ている場合に
+          # 「祝日と同じ普通のスキップ」として実行が緑のまま通過してしまう。
+          # ジョブを落とせば needs を張った後続は自動でskipされ、runも赤くなるので、
+          # fail-closed が呼び出し側の書き方に依存せず構造的に効く。
+          # 通知の成否に関わらず最後は必ず exit 1 で終わる
+          fail_undetermined() {
+            echo "判定日: $today (JST) / 判定不能: $1"
+            echo "::error::営業日を判定できませんでした。$1"
+            notify "営業日を判定できなかったため処理を見送りました。$1"
+            exit 1
+          }
+
+          # リポジトリ内のJSON（会社休日・祝日キャッシュ）を読み、日付キーのオブジェクトであることを
+          # 検証して標準出力に返す。取得・検証のいずれかに失敗したら終了ステータス1。
+          # このWFは actions/checkout をしない設計なのでContents API経由で読む。
+          # gh api はHTTPエラーでもレスポンスボディ（{"message":"Not Found",...}）をstdoutに出すため、
+          # 出力をそのまま使うと検証を通ってしまい「該当日0件＝営業日」に倒れる。
+          # 必ず終了ステータスで失敗を判定し、失敗時は中身を捨てる。
+          # ?ref= は必須。省くと既定ブランチ（master）が読まれるため、データを追加したPRのブランチ上では
+          # まだファイルが無く fail-closed に倒れる（実走で判明）。masterマージ後の
+          # schedule実行では既定ブランチ＝masterのため表面化せず、PR上でだけ静かに失敗するので気付きにくい。
+          # 実行中のcommitを見ることで、判定はそのrunが動いている内容と必ず一致する。
+          # キー形式まで見るのは想定外のJSON（APIのエラーボディなど）を受け入れないための二重の防御で、
+          # 条件は .github/scripts/holidays-sync/build-holidays-json.sh が書き出す形式および同スクリプトの
+          # 保存前検証と完全に同一にしてある（片方だけ緩めないこと）
+          fetch_dates_json() {
+            local path="$1" json=""
+            if ! json=$(gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" \
+              -H "Accept: application/vnd.github.raw" 2>/dev/null); then
+              return 1
+            fi
+            printf '%s' "$json" | jq -e '
+              type == "object" and length > 0
+              and (keys | all(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")))' >/dev/null 2>&1 || return 1
+            printf '%s' "$json"
+          }
+
+          # 日付は必ずJSTで解決する。呼び出し側のcronは JST 07:00 = UTC 前日22:00 に着弾することがあり、
+          # ランナー既定のUTCで日付を取ると1日ずれて前日の祝日を見てしまう
+          if [ -n "$CHECK_DATE" ]; then
+            # 不正な値のまま静かに当日判定へ落ちると、検証時に「効いているつもりで効いていない」
+            # 状態になる。形式が違えばジョブごと落として呼び出し側を fail-closed に倒す
+            case "$CHECK_DATE" in
+              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+              *)
+                echo "::error::check_date 入力が YYYY-MM-DD の形式ではありません: $CHECK_DATE"
+                exit 1
+                ;;
+            esac
+            today="$CHECK_DATE"
+          else
+            today=$(TZ=Asia/Tokyo date +%F)
+            # 判定日の指定が無い手動実行は、人が状況を見て動かしているためゲートを効かせず素通しする
+            # （cronの曜日指定が workflow_dispatch に効かないのと同じ方針）。
+            # check_date を指定した実行はこの分岐より前で確定するため素通ししない。
+            # 非営業日の挙動を確認したい場合に、その日が来るのを待たずに検証できる
+            if [ "${GITHUB_EVENT_NAME:-}" != "schedule" ]; then
+              decide true business_day "手動実行（${GITHUB_EVENT_NAME:-unknown}）は人の判断を尊重して素通しする"
+              exit 0
+            fi
+          fi
+          year="${today%%-*}"
+
+          # 形式が合っていても存在しない日付（2026-02-31など）はここで弾く。
+          # データの異常ではなく入力の誤りなので、Slack通知はせず ::error:: だけ出して落とす
+          if ! dow=$(TZ=Asia/Tokyo date -d "$today" +%u 2>/dev/null); then
+            echo "::error::判定日を日付として解釈できません: $today"
+            exit 1
+          fi
+
+          # 土日はJSONを一切引かずにここで返す（短絡）。曜日だけで決まるうえ、土日が営業日になることは
+          # 無いので誤判定の余地がない。祝日・会社休日のJSONが壊れていても・同期PRが放置されていても
+          # 土日は必ず false を返せる＝判定が外部データに依存しない経路を持てることが本質で、
+          # 取得2回ぶんの短縮は副次的な効果にすぎない。
+          # 1=月 ... 6=土, 7=日
+          if [ "$dow" -ge 6 ]; then
+            decide false weekend "土日（曜日番号 $dow）"
+            exit 0
+          fi
+
+          # 会社休日（年末年始とその他の特別休業日）。祝日データと同じフォーマットで持つため同じ関数で読める。
+          # 外部サービスではなくリポジトリ内のファイルなので、取得失敗はリポジトリ側の異常として
+          # fail-closed に倒す
+          if ! company_json=$(fetch_dates_json "$BUSINESS_DAY_DIR/$COMPANY_HOLIDAYS_FILE"); then
+            fail_undetermined "会社休日データを取得できませんでした（$BUSINESS_DAY_DIR/$COMPANY_HOLIDAYS_FILE が無い、または内容が不正）"
+          fi
+
+          # 年末年始も特別休業日もこのデータに含まれるため、当日のキーがあるかだけ見れば足りる。
+          # キーは YYYY-MM-DD に統一されている（変換は同期時の一度きり）ので完全一致で比較する
+          company_holiday=$(printf '%s' "$company_json" | jq -r --arg d "$today" '.[$d] // empty')
+          if [ -n "$company_holiday" ]; then
+            decide false company_holiday "会社休日（$company_holiday）"
+            exit 0
+          fi
+
+          # 祝日データはリポジトリ内のキャッシュだけを見る。実行時に内閣府CSVへ直接フォールバックすると
+          # 外部依存が毎日の判定に戻ってくるため採らない（同期は holidays-sync.yml の責務）
+          if ! holidays_json=$(fetch_dates_json "$BUSINESS_DAY_DIR/holidays-$year.json"); then
+            fail_undetermined "$year の祝日データを取得できませんでした（$BUSINESS_DAY_DIR/holidays-$year.json が無い、または内容が不正）。holidays-sync.yml が作る同期PRが放置されていないか確認してください"
+          fi
+
+          # 振替休日・国民の休日もこのデータに含まれる（内閣府CSVでは名称が「休日」）ため、
+          # 当日のキーがあるかだけ見れば足りる。曜日から振替日を計算する必要はない
+          holiday_name=$(printf '%s' "$holidays_json" | jq -r --arg d "$today" '.[$d] // empty')
+          if [ -n "$holiday_name" ]; then
+            decide false holiday "祝日（$holiday_name）"
+            exit 0
+          fi
+
+          decide true business_day "営業日（会社休日・祝日のいずれにも該当しない）"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          CHECK_DATE: ${{ inputs.check_date }}
+          NOTIFY_ON_FAILURE: ${{ inputs.notify_on_failure }}

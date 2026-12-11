@@ -1,0 +1,307 @@
+name: Dependabot patch merge
+
+on:
+  workflow_dispatch:
+
+# 手動実行とscheduleが重なると同じPRに2つのrunが走る。--match-head-commit があるため
+# 二重マージは起きないが、後からマージしようとした側が「自動マージに失敗しました」という
+# 誤った通知を出すため、同時実行を1本に制限する（既定でキャンセルはせず後続を待たせる）
+concurrency:
+  group: dependabot-patch-merge
+
+# permissionsを明示すると未記載のスコープはnoneになる。statusCheckRollupの取得には
+# checks / statuses / actions の3つがすべて必要で、1つでも欠けるとGraphQLが
+# "Resource not accessible by integration" を返し、ビルド結果を検証できないままになる。
+# actions が必要なのは、ghのクエリが checkSuite.workflowRun.workflow.name を常に解決するため
+# （workflowRun は Actions リソース。判定式で workflowName を使うかどうかに関係なく必要）
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: read
+
+# ワークフローをまたぐ変数の仕組みが無いため、LABEL_NAME は
+# dependabot-patch-check.yml の同名の値と必ず揃えること
+env:
+  # 自動マージ予定であることを表す制御用ラベル
+  LABEL_NAME: auto-merge-scheduled
+  # ビルド検証WFの workflow名 / ジョブ名。この2つが揃ってSUCCESSでなければマージしない。
+  # npm-build-check.yml の name: とジョブIDを変更したらここも必ず追従させる
+  BUILD_WORKFLOW_NAME: npm build check
+  BUILD_JOB_NAME: build
+
+jobs:
+  # 祝日・年末年始に本番デプロイしないための営業日判定。判定ロジックは business-day.yml の
+  # 1ファイルに集約してあり、当WFに置くのはこのgateジョブと merge 側の needs: / if: だけ。
+  # 運用を変えるとき（毎日実行にする・年末年始だけ止める等）に直すのも business-day.yml だけでよい
+  gate:
+    # forkされたリポジトリで判定が動かないようガードする（merge と同じ理由）
+    if: github.repository == 'hirorock/merge-state-lab'
+    uses: ./.github/workflows/business-day.yml
+    with:
+      # 判定不能（祝日データが読めない等）のとき、::error:: に加えてSlackにも理由を流す。
+      # 同じ理由の通知が2本飛ばないよう、これを true にするのは当WFだけにする
+      # （check WF は既定の false のまま）
+      notify_on_failure: true
+    secrets:
+      # secrets: inherit は使わず、判定WFが使うwebhookだけを明示的に渡す
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  merge:
+    needs: gate
+    # forkされたリポジトリで承認・マージが動かないようガードする（詳細は check WF の同じガード）。
+    # あわせて、gateが営業日と判定したときだけマージする。判定不能でgateが失敗した場合は
+    # needs によりこのジョブごとskipされるため、if: に needs.gate.result は書かなくてよい
+    if: |
+      github.repository == 'hirorock/merge-state-lab' &&
+      needs.gate.outputs.is_business_day == 'true'
+    # gh / jq / curl はプリインストール済み。checkout も setup-node も使わないため
+    # slimの固定オーバーヘッドを払わず数秒で終わる
+    runs-on: ubuntu-slim
+    # ハングしたrunがランナーと課金を占有し続けないための上限（目安は10〜11秒）
+    timeout-minutes: 10
+    steps:
+      # CIからPRブランチへは一切書き込まない（checkout・rebase・force pushをしない。理由は
+      # 下のcheck run件数の判定コメント）。競合・陳腐化の解消はDependabot自身に委ね、
+      # ラベルを残して次日に再試行する
+      - name: 自動マージ予定PRを処理
+        run: |
+          # 【重要】この set -e は下のPRごとのループには効かない。bashはサブシェルが `||` リストの
+          # 左辺にあると内部全体で set -e を抑止するため、`( ... ) || true` の中では再宣言しても
+          # 復旧しない。各ゲートは明示的に値を検証して見送りへ倒すこと（fail-closed）
+          set -euo pipefail
+
+          # Slackが未設定・不達でも見送り理由がログには必ず残るようにする。
+          # 通知が飛ばないまま静かにスキップされると、失敗に誰も気付けなくなるため
+          notify() {
+            printf '%s\n' "$@"
+            if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+              echo "::warning::SLACK_WEBHOOK_URL が未設定のためSlack通知を送信できません"
+              return 0
+            fi
+            payload=$(printf '%s\n' "$@" | jq -Rs '{text: .}')
+            # --max-time を付けないとSlack側が応答しないときにジョブのタイムアウトまで待ち続ける
+            curl -sf --max-time 15 -X POST -H "Content-Type: application/json" -d "$payload" "$SLACK_WEBHOOK_URL" \
+              || echo "::warning::Slack通知の送信に失敗しました"
+          }
+
+          # 一覧の取得に失敗するとその日は1件もマージされない。個別PRの見送りと違って
+          # ループに入る前に落ちるためnotifyを通らず、Slackには何も出ないまま静かに終わる。
+          # 影響が最も大きいケースなので、ここだけは明示的に通知してから失敗させる
+          if ! prs_json=$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --label "$LABEL_NAME" \
+            --state open \
+            --json number,url,title,isDraft,author,baseRefName 2>&1); then
+            notify "自動マージ対象PRの一覧を取得できなかったため、本日の自動マージを実行できませんでした（ラベルを残し次日に再試行します）" "" "$prs_json"
+            exit 1
+          fi
+
+          # 取得できても壊れたJSONだと以降の判定が成り立たないため、件数が数値で取れることまで確認する
+          count=$(echo "$prs_json" | jq 'length' 2>/dev/null || true)
+          case "$count" in
+            '' | *[!0-9]*)
+              notify "自動マージ対象PRの一覧を解釈できなかったため、本日の自動マージを実行できませんでした（ラベルを残し次日に再試行します）" "" "$prs_json"
+              exit 1
+              ;;
+          esac
+
+          # 0件のときは意図的にSlack通知を出さない。対象が無いのは平常状態であり、
+          # 毎営業日「対象なし」を通知すると本当に見るべき通知が埋もれるため。
+          # 「ラベル付与が壊れていて0件なのか、本当に更新が無いのか」を通知で区別する案は
+          # 検討したうえで採らない。将来security updatesを有効化すると、ラベルの付かない
+          # major・minorの脆弱性修正PRが人のレビュー待ちで開いたままになり、その状態を
+          # 異常として毎日通知してしまう（誤検知になる）ため
+          if [ "$count" -eq 0 ]; then
+            echo "自動マージ対象のPRはありません"
+            exit 0
+          fi
+
+          # 1件の失敗・Draft化が他のPRの処理を止めないよう、PRごとにサブシェルで実行する
+          echo "$prs_json" | jq -c '.[]' | while read -r pr; do
+            (
+              number=$(echo "$pr" | jq -r '.number')
+              url=$(echo "$pr" | jq -r '.url')
+              title=$(echo "$pr" | jq -r '.title')
+              is_draft=$(echo "$pr" | jq -r '.isDraft')
+              is_bot=$(echo "$pr" | jq -r '.author.is_bot')
+              author=$(echo "$pr" | jq -r '.author.login')
+              base_ref=$(echo "$pr" | jq -r '.baseRefName')
+
+              # Draft化は人手による停止シグナルのためスキップする
+              if [ "$is_draft" = "true" ]; then
+                echo "PR #$number はDraftのためスキップします"
+                exit 0
+              fi
+
+              # 制御用ラベルは人手でも付けられるため、作成者がDependabotであることを必ず確認する。
+              # loginの表記はAPIによって app/dependabot と dependabot[bot] に割れるため is_bot を主判定にする
+              if [ "$is_bot" != "true" ] || { [ "$author" != "app/dependabot" ] && [ "$author" != "dependabot[bot]" ]; }; then
+                echo "PR #$number はDependabotの作成ではないためスキップします (author=$author)"
+                exit 0
+              fi
+
+              # マージ先が master であることを確認する。ラベル付与側でも base を見ているので
+              # 通常ここには到達しないが、ラベルは人手でも付けられるため二重に確認する。
+              # master 以外へマージすると自動マージ＝即Dev/Stageデプロイになり、明示指示が
+              # 必要という運用に反する（要件は「対象ブランチは master のみ」）
+              if [ "$base_ref" != "master" ]; then
+                notify "PR #$number $title はマージ先が master ではないため自動マージを見送りました (base=$base_ref)" "$url"
+                exit 0
+              fi
+
+              # 取得に失敗した場合、以降の判定材料が空になり全ゲートが素通りしてしまうため、
+              # 失敗・欠落は必ずここで検出して見送る（fail-closed）。
+              # 2>&1 はエラー内容を通知に載せるため。成功時にghがstderrへ出力すると
+              # detailが壊れたJSONになるが、その場合も後続のjqが失敗し
+              # require_numberが捕捉して見送るので安全側に倒れる
+              if ! detail=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                --json headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits 2>&1); then
+                notify "PR #$number $title の情報取得に失敗したため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$detail"
+                exit 0
+              fi
+
+              # 数値ゲートに空文字が渡ると `[: : integer expression expected` となり
+              # 条件全体がfalse扱いになって検証を通過してしまう。必ず数値であることを確認する
+              require_number() {
+                case "$1" in
+                  '' | *[!0-9]*)
+                    notify "PR #$number $title の判定値($2)を取得できなかったため自動マージを見送りました" "$url"
+                    return 1
+                    ;;
+                esac
+              }
+
+              head_sha=$(echo "$detail" | jq -r '.headRefOid // empty')
+              merge_state=$(echo "$detail" | jq -r '.mergeStateStatus // empty')
+              review_decision=$(echo "$detail" | jq -r '.reviewDecision // empty')
+
+              if [ -z "$head_sha" ] || [ -z "$merge_state" ]; then
+                notify "PR #$number $title の状態を取得できなかったため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              # Dependabotのブランチに人手のcommitが積まれていないことを確認する。
+              # loginを解決できないcommitも安全側に倒して対象外にする
+              foreign_commits=$(echo "$detail" | jq '
+                [.commits[].authors[]
+                 | select(.login != "app/dependabot" and .login != "dependabot[bot]")] | length')
+              require_number "$foreign_commits" "foreign_commits" || exit 0
+              if [ "$foreign_commits" -ne 0 ]; then
+                notify "PR #$number $title にDependabot以外のcommitが含まれるため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              # patch更新PRが変更してよいのは依存定義ファイルだけ
+              foreign_files=$(echo "$detail" | jq '
+                [.files[].path
+                 | select(. != "package.json" and . != "package-lock.json")] | length')
+              require_number "$foreign_files" "foreign_files" || exit 0
+              if [ "$foreign_files" -ne 0 ]; then
+                notify "PR #$number $title に依存定義以外のファイル変更が含まれるため自動マージを見送りました" "$url"
+                exit 0
+              fi
+
+              # UNKNOWN はGitHubがマージ可否を計算中の状態で、Dependabotのforce-push直後に
+              # 起こりやすい。競合とは違い「まだ判定できていない」だけなので、理由を書き分けて
+              # 次日に再試行する。
+              # このゲートは必ずビルド検証より前に置くこと。force-push直後は
+              # statusCheckRollup が空になる窓があり（実際に起こる）、下のビルドゲートが
+              # 先に評価されると「check runが0件＝承認待ちで終端した、回復しない」と誤診して
+              # 健全なPRの作り直しを案内してしまう
+              if [ "$merge_state" = "UNKNOWN" ]; then
+                notify "PR #$number $title はマージ可否の判定中のため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # 必須ステータスチェックは設定しない方針のため、ビルド結果をここで明示的にゲートする。
+              # 「チェックが0件でない」だけでは不十分。check WF（Dependabot patch check）の
+              # label ジョブは pathsフィルタを持たず全PRでcheck runを乗せるため、pathsの都合で
+              # ビルド検証がskipされていても0件にはならず素通りしてしまう。
+              # そのためビルド検証WFが名前で存在しSUCCESSであることを直接確認する
+              build_success=$(echo "$detail" | jq \
+                --arg wf "$BUILD_WORKFLOW_NAME" --arg job "$BUILD_JOB_NAME" '
+                [(.statusCheckRollup // [])[]
+                 | select(.workflowName == $wf and .name == $job)
+                 | select(((.conclusion // "") | ascii_upcase) == "SUCCESS")] | length')
+              require_number "$build_success" "build_success" || exit 0
+
+              # check runが1件も無い状態は「ビルドが失敗した」とは復旧手順が違う。
+              # CIがPRブランチへ書き込むとrunが承認待ち（action_required・ジョブ0件）で
+              # 即終端してcheck runが生成されず、本番は必須チェックが無いためGitHubは
+              # マージを拒否せずUNSTABLEを返す。head SHAが変わらないと回復しないので、
+              # 毎日の通知を見た人が @dependabot recreate に辿り着けるよう理由を書き分ける。
+              # なお判定中（UNKNOWN）で0件になる窓は上のゲートで先に弾いている。
+              # ここでの件数はメッセージ用であり、ゲートはあくまで上のbuild_successで行う
+              total_checks=$(echo "$detail" | jq '(.statusCheckRollup // []) | length')
+              require_number "$total_checks" "total_checks" || exit 0
+              if [ "$build_success" -eq 0 ]; then
+                if [ "$total_checks" -eq 0 ]; then
+                  notify "PR #$number $title はcheck runが1件も存在しないため自動マージを見送りました。runが承認待ち（action_required）で終端している可能性が高く、次日に再試行しても回復しません。PRに @dependabot recreate をコメントしてhead SHAを作り直してください" "$url"
+                else
+                  notify "PR #$number $title はビルド検証（$BUILD_WORKFLOW_NAME / $BUILD_JOB_NAME）が成功していないため自動マージを見送りました（ラベルを残し次日に再試行します）。check runの結論はhead SHAごとに固定されるため、head SHAが変わらなければ翌日も同じ結果になります。Actionsでビルド検証を再実行するか、PRに @dependabot rebase をコメントしてください" "$url"
+                fi
+                exit 0
+              fi
+
+              # ビルド検証以外のチェックにも失敗・未完了が無いことを確認する。
+              # 未完了なら翌日には結論が出ているが、失敗で確定している場合はhead SHAが
+              # 変わらないかぎり翌日も同じ結果になるため、通知では両方の手当てを案内する
+              unfinished_checks=$(echo "$detail" | jq '
+                [(.statusCheckRollup // [])[]
+                 | (.conclusion // .state // "") | ascii_upcase
+                 | select(. != "SUCCESS" and . != "NEUTRAL" and . != "SKIPPED")] | length')
+              require_number "$unfinished_checks" "unfinished_checks" || exit 0
+              if [ "$unfinished_checks" -ne 0 ]; then
+                notify "PR #$number $title はチェックが未完了または失敗のため自動マージを見送りました（ラベルを残し次日に再試行します）。失敗で確定している場合はhead SHAが変わらなければ翌日も同じ結果になるため、Actionsで該当チェックを再実行するか、PRに @dependabot rebase をコメントしてください" "$url"
+                exit 0
+              fi
+
+              # 競合・陳腐化はCIから触らずDependabot自身に解消させる（rebase-strategy の既定が auto で、
+              # baseが動いて競合した自分のPRを自発的に作り直す。拒否コメントの直後に自力で
+              # 解消しマージまで到達した）。ここから @dependabot recreate をコメントしても効かない。
+              # Dependabotは投稿者がpush権限を持つcollaboratorかを見ており、GITHUB_TOKENの
+              # github-actions[bot] は該当しないため拒否される。効かないコメントで
+              # PRのコメント欄を埋めないよう投稿はせず、通知で人が手を打つ手順を案内する。
+              # DIRTY は競合、BEHIND は陳腐化で意味が違うため通知にstateを載せる。
+              # BEHIND は「ブランチを最新にすることを必須にする」設定が前提で、本番は必須
+              # ステータスチェックを設定しない方針のため実際には返らない。設定が変わったときに
+              # 効くよう条件には残す
+              if [ "$merge_state" = "DIRTY" ] || [ "$merge_state" = "BEHIND" ]; then
+                notify "PR #$number $title はdefaultブランチと競合または陳腐化しているため自動マージを見送りました (state=$merge_state)。Dependabotの自動rebaseで解消されない場合は、PRに @dependabot recreate をコメントしてください（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # 人が「変更を要求」で止めた場合。ここで承認を足してもPRはBLOCKEDのままマージは
+              # 失敗し、却下レビューが取り下げられるまで毎日同じ失敗を繰り返す。Draftと同じ
+              # 停止シグナルとして扱って見送る
+              if [ "$review_decision" = "CHANGES_REQUESTED" ]; then
+                notify "PR #$number $title は変更が要求されているため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url"
+                exit 0
+              fi
+
+              # 前日までの失敗で既に承認済みの場合に承認を重複させない。
+              # 承認の失敗も明示的に検出する。冒頭のとおりここでは set -e が効かないため、
+              # 見逃すと後続のマージが「review required」で落ち、真因が承認側にあることが
+              # 通知から読み取れないまま毎日同じ失敗を繰り返すことになる
+              if [ "$review_decision" != "APPROVED" ]; then
+                if ! approve_error=$(gh pr review --approve "$url" 2>&1); then
+                  notify "PR #$number $title の自動承認に失敗したため自動マージを見送りました（ラベルを残し次日に再試行します）" "$url" "" "$approve_error"
+                  exit 0
+                fi
+              fi
+
+              # 上記の判定に使ったhead SHAを固定してマージし、判定〜マージ間にheadが動いた場合は失敗させる
+              if error=$(gh pr merge --rebase --match-head-commit "$head_sha" "$url" 2>&1); then
+                gh pr edit "$url" --remove-label "$LABEL_NAME"
+                notify "PR #$number $title を自動マージしました" "$url"
+              else
+                # 失敗時はラベルを残し、次日の07:00/10:00のサイクルで再試行させる
+                notify "PR #$number $title の自動マージに失敗しました（ラベルを残し次日に再試行します）" "$url" "" "$error"
+              fi
+            ) || true
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
