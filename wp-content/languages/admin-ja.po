@@ -2,7 +2,7 @@
 # This file is distributed under the same license as the WordPress - 6.9.x - Administration package.
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-03-13 13:31:48+0000\n"
+"PO-Revision-Date: 2026-11-20 13:31:51+0000\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
@@ -10,6 +10,14 @@ msgstr ""
 "X-Generator: GlotPress/4.1.0\n"
 "Language: ja_JP\n"
 "Project-Id-Version: WordPress - 6.9.x - Administration\n"
+
+#: wp-admin/includes/comment.php:172 wp-admin/includes/comment.php:196
+msgid "Sorry, you are not allowed to move this comment to that post."
+msgstr "このコメントを投稿に移動する権限がありません。"
+
+#: wp-admin/includes/comment.php:87
+msgid "The comment type cannot be changed."
+msgstr "コメントタイプは変更できません。"
 
 #: wp-admin/widgets-form.php:413
 msgid "Enable accessibility mode"
@@ -15638,7 +15646,7 @@ msgid "Go Back"
 msgstr "戻る"
 
 #: wp-admin/comment.php:295 wp-admin/edit-comments.php:300
-#: wp-admin/includes/comment.php:55
+#: wp-admin/includes/comment.php:57
 msgid "Sorry, you are not allowed to edit comments on this post."
 msgstr "この投稿へのコメントを編集する権限がありません。"
 
@@ -15698,7 +15706,7 @@ msgstr "このコメントをスパムとしてマークしました。"
 msgid "This comment is currently in the Trash."
 msgstr "このコメントは現在ゴミ箱内にあります。"
 
-#: wp-admin/about.php:514
+#: wp-admin/about.php:534
 msgid "Go to Dashboard"
 msgstr "ダッシュボードへ移動"
 
@@ -15770,15 +15778,15 @@ msgstr "詳細情報:"
 msgid "Caution:"
 msgstr "注意:"
 
-#: wp-admin/about.php:507
+#: wp-admin/about.php:527
 msgid "Go to Dashboard &rarr; Updates"
 msgstr "ダッシュボード &rarr; 更新へ移動"
 
-#: wp-admin/about.php:514
+#: wp-admin/about.php:534
 msgid "Go to Dashboard &rarr; Home"
 msgstr "ダッシュボード &rarr; ホームへ移動"
 
-#: wp-admin/about.php:301
+#: wp-admin/about.php:321
 msgid "Welcome to WordPress 6.9"
 msgstr "WordPress 6.9へようこそ"
 
@@ -15787,43 +15795,44 @@ msgstr "WordPress 6.9へようこそ"
 msgid "What&#8217;s New"
 msgstr "新着情報"
 
-#: wp-admin/about.php:527
+#: wp-admin/about.php:547
 msgid "Maintenance Release"
 msgstr "メンテナンスリリース"
 
-#: wp-admin/about.php:530
+#: wp-admin/about.php:550
 msgid "Security Release"
 msgstr "セキュリティリリース"
 
-#: wp-admin/about.php:533
+#: wp-admin/about.php:553
 msgid "Maintenance and Security Release"
 msgstr "メンテナンスとセキュリティのリリース"
 
 #. translators: %s: WordPress version.
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:70 wp-admin/about.php:90 wp-admin/about.php:130
+#: wp-admin/about.php:70 wp-admin/about.php:90 wp-admin/about.php:110
 #: wp-admin/about.php:150 wp-admin/about.php:170 wp-admin/about.php:190
-#: wp-admin/about.php:210 wp-admin/about.php:255 wp-admin/about.php:539
+#: wp-admin/about.php:210 wp-admin/about.php:230 wp-admin/about.php:275
+#: wp-admin/about.php:559
 msgid "<strong>Version %s</strong> addressed some security issues."
 msgstr "<strong>バージョン %s</strong> では複数のセキュリティ問題に対応しました。"
 
 #. translators: %s: WordPress version.
 #. translators: 1: WordPress version number, 2: Plural number of bugs.
-#: wp-admin/about.php:230 wp-admin/about.php:275 wp-admin/about.php:542
+#: wp-admin/about.php:250 wp-admin/about.php:295 wp-admin/about.php:562
 msgid "<strong>Version %1$s</strong> addressed %2$s bug."
 msgid_plural "<strong>Version %1$s</strong> addressed %2$s bugs."
 msgstr[0] "<strong>バージョン %1$s</strong> では%2$s個のバグを修正しました。"
 
 #. translators: 1: WordPress version number, 2: Plural number of bugs. Singular
 #. security issue.
-#: wp-admin/about.php:548
+#: wp-admin/about.php:568
 msgid "<strong>Version %1$s</strong> addressed a security issue and fixed %2$s bug."
 msgid_plural "<strong>Version %1$s</strong> addressed a security issue and fixed %2$s bugs."
 msgstr[0] "<strong>バージョン %1$s</strong> はセキュリティ問題に対応し、%2$s個のバグを修正しました。"
 
 #. translators: 1: WordPress version number, 2: Plural number of bugs. More
 #. than one security issue.
-#: wp-admin/about.php:554
+#: wp-admin/about.php:574
 msgid "<strong>Version %1$s</strong> addressed some security issues and fixed %2$s bug."
 msgid_plural "<strong>Version %1$s</strong> addressed some security issues and fixed %2$s bugs."
 msgstr[0] "<strong>バージョン %1$s</strong> はいくつかのセキュリティ問題に対応し、%2$s個のバグを修正しました。"
@@ -15832,8 +15841,9 @@ msgstr[0] "<strong>バージョン %1$s</strong> はいくつかのセキュリ�
 #. translators: %s: Documentation URL.
 #: wp-admin/about.php:77 wp-admin/about.php:97 wp-admin/about.php:117
 #: wp-admin/about.php:137 wp-admin/about.php:157 wp-admin/about.php:177
-#: wp-admin/about.php:197 wp-admin/about.php:217 wp-admin/about.php:242
-#: wp-admin/about.php:262 wp-admin/about.php:287 wp-admin/about.php:560
+#: wp-admin/about.php:197 wp-admin/about.php:217 wp-admin/about.php:237
+#: wp-admin/about.php:262 wp-admin/about.php:282 wp-admin/about.php:307
+#: wp-admin/about.php:580
 msgid "For more information, see <a href=\"%s\">the release notes</a>."
 msgstr "詳しくは<a href=\"%s\">リリースノート</a>をご覧ください。"
 
@@ -15893,21 +15903,21 @@ msgstr "返信先"
 msgid "Submitted on"
 msgstr "送信日"
 
-#: wp-admin/about.php:528
+#: wp-admin/about.php:548
 msgid "Maintenance Releases"
 msgstr "メンテナンスリリース"
 
-#: wp-admin/about.php:531
+#: wp-admin/about.php:551
 msgid "Security Releases"
 msgstr "セキュリティリリース"
 
-#: wp-admin/about.php:65 wp-admin/about.php:534
+#: wp-admin/about.php:65 wp-admin/about.php:554
 msgid "Maintenance and Security Releases"
 msgstr "メンテナンスとセキュリティのリリース"
 
 #. translators: %s: WordPress version.
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:110 wp-admin/about.php:537
+#: wp-admin/about.php:130 wp-admin/about.php:557
 msgid "<strong>Version %s</strong> addressed one security issue."
 msgstr "<strong>バージョン %s</strong> ではセキュリティ問題1件に対応しました。"
 
@@ -16013,7 +16023,7 @@ msgstr "いいえ、この接続は許可しません"
 msgid "You will be returned to the WordPress Dashboard, and no changes will be made."
 msgstr "WordPress ダッシュボードに戻り、変更は反映されません。"
 
-#: wp-admin/about.php:507
+#: wp-admin/about.php:527
 msgid "Go to Updates"
 msgstr "更新へ移動"
 
@@ -16053,7 +16063,7 @@ msgid_plural "This will grant access to <a href=\"%1$s\">all %2$s sites on the n
 msgstr[0] "これにより、<a href=\"%1$s\">特権管理者権限のあるネットワーク上の%2$s件のサイト</a>へのアクセスを許可します。"
 
 #. translators: %s: Version number.
-#: wp-admin/about.php:423
+#: wp-admin/about.php:443
 msgid "Learn more about WordPress %s"
 msgstr "WordPress %sの詳細"
 
@@ -16063,22 +16073,22 @@ msgid "https://make.wordpress.org/core/wordpress-%s-field-guide/"
 msgstr "https://make.wordpress.org/core/wordpress-%s-field-guide/"
 
 #. translators: 1: WordPress version number, 2: Link to update WordPress
-#: wp-admin/about.php:563
+#: wp-admin/about.php:583
 msgid "Important! Your version of WordPress (%1$s) is no longer supported, you will not receive any security updates for your website. To keep your site secure, please <a href=\"%2$s\">update to the latest version of WordPress</a>."
 msgstr "重要: お使いの WordPress バージョン (%1$s) はサポートされなくなったため、サイトでセキュリティ更新プログラムを受け取ることができません。サイトを安全に保つため、<a href=\"%2$s\">最新バージョンの WordPress に更新</a>してください。"
 
 #. translators: 1: WordPress version number, 2: Link to update WordPress
-#: wp-admin/about.php:566
+#: wp-admin/about.php:586
 msgid "Important! Your version of WordPress (%1$s) will stop receiving security updates in the near future. To keep your site secure, please <a href=\"%2$s\">update to the latest version of WordPress</a>."
 msgstr "重要: お使いの WordPress バージョン (%1$s) では、近い将来にセキュリティアップデートの受信が終了します。サイトを安全に保つため、<a href=\"%2$s\">最新バージョンの WordPress に更新</a>してください。"
 
 #. translators: %s: The major version of WordPress for this branch.
-#: wp-admin/about.php:569
+#: wp-admin/about.php:589
 msgid "This is the final release of WordPress %s"
 msgstr "これは WordPress %s の最新リリースです"
 
 #. translators: The localized WordPress download URL.
-#: wp-admin/about.php:572
+#: wp-admin/about.php:592
 msgid "https://wordpress.org/download/"
 msgstr "http://ja.wordpress.org/download/"
 
@@ -16107,7 +16117,7 @@ msgid "<a href=\"https://wordpress.org/support/forums/\">Support forums</a>"
 msgstr "<a href=\"https://ja.wordpress.org/support/forums/\">サポートフォーラム</a>"
 
 #. translators: 1: Learn WordPress link, 2: Workshops link.
-#: wp-admin/about.php:432
+#: wp-admin/about.php:452
 msgid "<a href=\"%1$s\">Learn WordPress</a> is a free resource for new and experienced WordPress users. Learn is stocked with how-to videos on using various features in WordPress, <a href=\"%2$s\">interactive workshops</a> for exploring topics in-depth, and lesson plans for diving deep into specific areas of WordPress."
 msgstr "<a href=\"%1$s\">Learn WordPress</a> は WordPress の初心者と経験者、両者のための無料リソースです。Learn には、WordPress の様々な機能を使用するためのハウツー動画、トピックを深く掘り下げる<a href=\"%2$s\">対話型ワークショップ</a>、WordPress の特定の領域を深く探るレッスンプランが用意されています。"
 
@@ -16238,26 +16248,26 @@ msgstr "https://make.wordpress.org/contribute/"
 #. translators: %s: WordPress version.
 #: wp-admin/about.php:80 wp-admin/about.php:100 wp-admin/about.php:120
 #: wp-admin/about.php:140 wp-admin/about.php:160 wp-admin/about.php:180
-#: wp-admin/about.php:200 wp-admin/about.php:220 wp-admin/about.php:245
-#: wp-admin/about.php:265 wp-admin/about.php:290
+#: wp-admin/about.php:200 wp-admin/about.php:220 wp-admin/about.php:240
+#: wp-admin/about.php:265 wp-admin/about.php:285 wp-admin/about.php:310
 msgid "https://wordpress.org/support/wordpress-version/version-%s/"
 msgstr "https://wordpress.org/support/wordpress-version/version-%s/"
 
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:491
+#: wp-admin/about.php:511
 msgid "Explore the WordPress %s Field Guide. Learn about the changes in this release with detailed developer notes to help you build with WordPress."
 msgstr "WordPress %s フィールドガイドをご覧ください。このリリースの変更について、WordPress での構築に役立つ詳細な開発者向けノートを学習できます。"
 
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:464
+#: wp-admin/about.php:484
 msgid "Read the WordPress %s Release Notes for information on installation, enhancements, fixed issues, release contributors, learning resources, and the list of file changes."
 msgstr "WordPress %s リリースノートをお読みください。インストール、機能拡張、修正された問題、リリースの貢献者、学習リソース、変更されたファイルのリストに関する情報が記載されています。"
 
-#: wp-admin/about.php:376
+#: wp-admin/about.php:396
 msgid "Performance updates"
 msgstr "パフォーマンスの改善"
 
-#: wp-admin/about.php:385
+#: wp-admin/about.php:405
 msgid "Accessibility improvements"
 msgstr "アクセシビリティの改善"
 
@@ -16265,12 +16275,12 @@ msgstr "アクセシビリティの改善"
 msgid "Created by a worldwide team of passionate individuals"
 msgstr "情熱のある人々からなる世界中のチームによって作成されました"
 
-#: wp-admin/about.php:393
+#: wp-admin/about.php:413
 msgid "And much more"
 msgstr "それだけではありません !"
 
 #. translators: %s: Version number.
-#: wp-admin/about.php:399
+#: wp-admin/about.php:419
 msgid "For a comprehensive overview of all the new features and enhancements in WordPress %s, please visit the feature-showcase website."
 msgstr "WordPress %sのすべての新機能と拡張に関する包括的な紹介については、機能ショーケースのサイトをご覧ください。"
 
@@ -16279,66 +16289,66 @@ msgstr "WordPress %sのすべての新機能と拡張に関する包括的な紹
 msgid "https://wordpress.org/download/releases/%s/"
 msgstr "https://ja.wordpress.org/download/releases/%s/"
 
-#: wp-admin/about.php:407
+#: wp-admin/about.php:427
 msgid "See everything new"
 msgstr "すべての新情報を見る"
 
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:454
+#: wp-admin/about.php:474
 msgid "WordPress %s Release Notes"
 msgstr "WordPress %s リリースノート"
 
 #. translators: %s: WordPress version number.
-#: wp-admin/about.php:481
+#: wp-admin/about.php:501
 msgid "WordPress %s Field Guide"
 msgstr "WordPress %s フィールドガイド"
 
-#: wp-admin/about.php:302
+#: wp-admin/about.php:322
 msgid "WordPress 6.9 introduces a more intuitive way to create content, together. Every detail is designed to fit your creative flow, from Notes that let you collaborate directly in the editor to a powerful Command Palette that helps you reach every part of your site."
 msgstr "WordPress 6.9ではコンテンツの共同作成を加速する直感的な手段が導入されました。「ノート」を使えばエディター内で直接コラボレーションでき、強力な「コマンドパレット」はサイトのあらゆる部分にすばやくアクセスできます。すべてのディテールがあなたのクリエイティブなフローにフィットするよう設計されています。"
 
-#: wp-admin/about.php:308
+#: wp-admin/about.php:328
 msgctxt "about page section title"
 msgid "Notes"
 msgstr "ノート"
 
-#: wp-admin/about.php:310
+#: wp-admin/about.php:330
 msgid "Leave feedback right where you’re working."
 msgstr "作業しているその場でフィードバックする。"
 
-#: wp-admin/about.php:311
+#: wp-admin/about.php:331
 msgid "With notes attached directly to blocks, your team can stay aligned, track changes, and turn feedback into action all in one place. Whether you&#8217;re working on copy or refining design, collaboration happens seamlessly on the canvas itself."
 msgstr "ブロックに直接、添付されたノートにより、チームは歩調を合わせ、変更を追跡し、フィードバックをその場でアクションに変えられます。コピーでもデザインの調整でも、コラボレーションはキャンバス上でシームレスに行われます。"
 
-#: wp-admin/about.php:328
+#: wp-admin/about.php:348
 msgid "Visual drag and drop"
 msgstr "ビジュアルなドラッグ & ドロップ"
 
-#: wp-admin/about.php:330
+#: wp-admin/about.php:350
 msgid "Design flows naturally."
 msgstr "デザインが自然に流れる。"
 
-#: wp-admin/about.php:331
+#: wp-admin/about.php:351
 msgid "Building layouts is now more intuitive and flexible with clear drag handles and a live preview that shows exactly what you&#8217;re moving—a faster way to build pages."
 msgstr "レイアウト作成が、より直感的で柔軟になりました。クリアなドラッグ用ハンドルと移動中の要素をそのまま表示するライブプレビューにより、ページ構築がさらに加速します。"
 
-#: wp-admin/about.php:338
+#: wp-admin/about.php:358
 msgid "Command Palette, everywhere"
 msgstr "どこでも、コマンドパレット"
 
-#: wp-admin/about.php:340
+#: wp-admin/about.php:360
 msgid "Your tools are always at hand."
 msgstr "ツールが常に手元に。"
 
-#: wp-admin/about.php:341
+#: wp-admin/about.php:361
 msgid "Access the Command Palette from any part of your site, whether you&#8217;re writing your latest post, deep in design in the Site Editor, or browsing your plugins. Everything you need, just a few keystrokes away."
 msgstr "サイトのどこからでもコマンドパレットにアクセスできます。最新の投稿を書いているときも、サイトエディターでデザインに没頭しているときも、プラグインを表示しているときも、必要なのはただ数回のキー操作だけです。"
 
-#: wp-admin/about.php:358
+#: wp-admin/about.php:378
 msgid "Fit text to container"
 msgstr "テキストをコンテナに合わせる"
 
-#: wp-admin/about.php:360
+#: wp-admin/about.php:380
 msgid "Content that adapts."
 msgstr "コンテンツの自動調整。"
 
@@ -16347,14 +16357,14 @@ msgstr "コンテンツの自動調整。"
 msgid "%s has failed to upload."
 msgstr "%s のアップロードに失敗しました。"
 
-#: wp-admin/about.php:361
+#: wp-admin/about.php:381
 msgid "A new typography option for text-based blocks, starting with the Paragraph and Heading blocks, that automatically adjusts font size to fill its container perfectly. Ideal for banners, callouts, and standout moments in your design. No manual tweaks, just an instant clean design."
 msgstr "テキストベースのブロック向けに新しいタイポグラフィオプションが、まず段落ブロックと見出しブロックに追加されました。フォントサイズは自動で調整され、コンテナにぴったり収まります。バナーや強調表示、デザインを際立たせたい場面に最適です。もう手動で微調整する必要はなく、瞬時にクリーンなデザインを実現できます。"
 
-#: wp-admin/about.php:386
+#: wp-admin/about.php:406
 msgid "70+ accessibility fixes and enhancements focus on central areas of the WordPress experience. From globally hiding CSS-generated content from assistive technology and improvements to screen reader announcements and user experience, to fixing cursor position and keeping typing focus when clicking on an autocomplete suggestion item."
 msgstr "WordPress 体験の中核部分にフォーカスした70件以上のアクセシビリティ項目が修正、改善されました。それには、CSS で生成されたコンテンツの、支援技術からのグローバルな非表示や、スクリーンリーダーのアナウンスとユーザー体験の改善、カーソル位置の修正、オートコンプリート候補をクリックした際の入力フォーカスの維持が含まれます。"
 
-#: wp-admin/about.php:377
+#: wp-admin/about.php:397
 msgid "WordPress 6.9 includes a broad set of performance enhancements. A better <abbr>LCP</abbr> (Largest Contentful Paint) metric is achieved through improved loading of conditional and inlined stylesheets, script loading with fetchpriority support, and additional core optimizations. Editor advances include fixes for layout shifts caused by the Video block and faster loading of the terms selector."
 msgstr "WordPress 6.9ではパフォーマンスが多くの面で改善されています。条件付きおよびインラインスタイルシートの読み込みの改善、fetchpriority に対応したスクリプト読み込み、その他のコア最適化が、より良い <abbr>LCP</abbr> (Largest Contentful Paint) 指標を実現します。エディターの改善では、動画ブロックによるレイアウトのずれを修正し、タームセレクターの読み込みを高速化しました。"
