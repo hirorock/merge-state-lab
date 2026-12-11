@@ -1387,11 +1387,12 @@ class WP_REST_Posts_Controller extends WP_REST_Controller {
 
 		// Author.
 		if ( ! empty( $schema['properties']['author'] ) && ! empty( $request['author'] ) ) {
-			$post_author    = (int) $request['author'];
-			$current_author = isset( $existing_post ) ? (int) $existing_post->post_author : 0;
+			$post_author = (int) $request['author'];
 
-			if ( get_current_user_id() !== $post_author && $current_author !== $post_author ) {
-				if ( ! is_user_member_of_blog( $post_author ) ) {
+			if ( get_current_user_id() !== $post_author ) {
+				$user_obj = get_userdata( $post_author );
+
+				if ( ! $user_obj ) {
 					return new WP_Error(
 						'rest_invalid_author',
 						__( 'Invalid author ID.' ),

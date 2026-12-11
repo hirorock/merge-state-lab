@@ -17,6 +17,7 @@ updates:
       interval: cron
       cronjob: "0 14 * * *"
     target-branch: master
+    # 動作確認のため再実行（設定の変更でDependabotの確認が走る）
     open-pull-requests-limit: 5
     # labels: は書かない。書くとDependabotの既定ラベルを置き換えてしまい、
     # 指定したラベルがリポジトリに無い場合は付与されず警告コメントだけが残る。
